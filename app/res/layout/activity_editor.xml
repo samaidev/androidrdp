@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#FFF4F5F7"
+    android:padding="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <TextView android:id="@+id/labelName" style="@style/FieldLabel" android:text="@string/field_name" />
+        <EditText android:id="@+id/etName" style="@style/FieldInput" android:inputType="text" />
+
+        <TextView android:id="@+id/labelHost" style="@style/FieldLabel" android:text="@string/field_host" />
+        <EditText android:id="@+id/etHost" style="@style/FieldInput" android:inputType="text" android:hint="192.168.1.100" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingRight="8dp">
+                <TextView style="@style/FieldLabel" android:text="@string/field_port" />
+                <EditText android:id="@+id/etPort" style="@style/FieldInput" android:inputType="number" android:text="3389" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingLeft="8dp">
+                <TextView style="@style/FieldLabel" android:text="@string/field_domain" />
+                <EditText android:id="@+id/etDomain" style="@style/FieldInput" android:inputType="text" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <TextView style="@style/FieldLabel" android:text="@string/field_user" />
+        <EditText android:id="@+id/etUser" style="@style/FieldInput" android:inputType="text" />
+
+        <TextView style="@style/FieldLabel" android:text="@string/field_pass" />
+        <EditText android:id="@+id/etPass" style="@style/FieldInput" android:inputType="textPassword" />
+
+        <TextView style="@style/FieldLabel" android:text="@string/field_resolution" />
+        <Spinner android:id="@+id/spResolution"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:padding="8dp"
+            android:background="@drawable/edit_bg" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingRight="8dp">
+                <TextView style="@style/FieldLabel" android:text="@string/field_color" />
+                <Spinner android:id="@+id/spColor"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/edit_bg" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingLeft="8dp">
+                <TextView style="@style/FieldLabel" android:text="@string/field_security" />
+                <Spinner android:id="@+id/spSecurity"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/edit_bg" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/perf_title"
+            style="@style/FieldLabel"
+            android:textStyle="bold" />
+
+        <CheckBox android:id="@+id/cbWallpaper" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/perf_wallpaper" android:checked="true" />
+        <CheckBox android:id="@+id/cbWinDrag" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/perf_windrag" android:checked="true" />
+        <CheckBox android:id="@+id/cbMenuAnim" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/perf_menuanim" android:checked="true" />
+        <CheckBox android:id="@+id/cbThemes" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/perf_themes" android:checked="true" />
+        <CheckBox android:id="@+id/cbFontSmooth" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/perf_fontsmooth" />
+
+        <Button
+            android:id="@+id/btnSave"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginTop="16dp"
+            android:text="@string/save"
+            android:textColor="#FFFFFFFF"
+            android:textSize="16sp"
+            android:background="@drawable/btn_bg" />
+
+        <Button
+            android:id="@+id/btnCancel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/cancel" />
+    </LinearLayout>
+</ScrollView>

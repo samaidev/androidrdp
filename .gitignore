@@ -1,0 +1,9 @@
+build/
+build-tests/
+*.apk
+!release/*.apk
+debug.keystore
+*.keystore
+!debug-*
+.DS_Store
+*.log

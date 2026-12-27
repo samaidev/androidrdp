@@ -1,0 +1,12 @@
+LiteRDP
+Copyright 2026 LiteRDP contributors
+
+This product includes software developed as part of the FreeRDP project
+(https://github.com/FreeRDP/FreeRDP), licensed under the Apache License,
+Version 2.0. Specifically, the RDP bitmap RLE decompression algorithm in
+app/src/com/literdp/rdp/BitmapDecompress.java is a Java reimplementation of
+the algorithm from FreeRDP's libfreerdp/codec (originally by Jay Sorg), and
+parts of the protocol byte-level behavior follow FreeRDP's implementation.
+
+This product implements protocols specified by Microsoft Open Specifications:
+MS-RDPBCGR, MS-RDPEGDI, MS-CSSP, MS-NLMP, MS-RDPELE, MS-RDPECLIP, MS-RDPEDYP.

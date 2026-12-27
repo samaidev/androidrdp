@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">轻远程桌面 (RDP)</string>
+
+    <!-- 主界面 -->
+    <string name="add_connection">＋ 添加连接</string>
+    <string name="settings">设置</string>
+    <string name="empty_list">暂无连接\n点击下方按钮添加 Windows 电脑</string>
+    <string name="action_edit">编辑</string>
+    <string name="action_duplicate">复制</string>
+    <string name="action_delete">删除</string>
+    <string name="confirm_delete">确定删除 “%1$s” 吗？</string>
+
+    <!-- 编辑页 -->
+    <string name="editor_title">连接配置</string>
+    <string name="field_name">名称</string>
+    <string name="field_host">主机地址 (IP 或域名)</string>
+    <string name="field_port">端口</string>
+    <string name="field_user">用户名</string>
+    <string name="field_pass">密码</string>
+    <string name="field_domain">域 (可选)</string>
+    <string name="field_resolution">分辨率</string>
+    <string name="field_color">色彩深度</string>
+    <string name="field_security">安全模式</string>
+    <string name="perf_title">性能选项</string>
+    <string name="perf_wallpaper">禁用桌面壁纸</string>
+    <string name="perf_windrag">禁用拖动时显示窗口内容</string>
+    <string name="perf_menuanim">禁用菜单动画</string>
+    <string name="perf_themes">禁用视觉主题</string>
+    <string name="perf_fontsmooth">启用字体平滑</string>
+    <string name="save">保存</string>
+    <string name="cancel">取消</string>
+
+    <!-- 设置页 -->
+    <string name="settings_title">设置</string>
+    <string name="field_scale">默认缩放方式</string>
+    <string name="field_touch">默认触控模式</string>
+    <string name="field_trust">信任所有证书 (NLA/TLS)</string>
+    <string name="field_keep_on">会话中保持屏幕常亮</string>
+    <string name="back">返回</string>
+
+    <!-- 会话 -->
+    <string name="session_title">远程会话</string>
+    <string name="connecting">正在连接…</string>
+    <string name="state_connecting">正在连接</string>
+    <string name="state_negotiating">正在协商协议</string>
+    <string name="state_auth">正在认证</string>
+    <string name="state_mcs">正在建立通道</string>
+    <string name="state_caps">正在交换能力</string>
+    <string name="state_active">已连接</string>
+    <string name="connection_error">连接失败</string>
+    <string name="confirm_disconnect">确定断开连接吗？</string>
+    <string name="touch_direct_mode">触摸模式：直接触控</string>
+    <string name="touch_pointer_mode">触摸模式：指针 (触控板)</string>
+    <string name="scale_fit">缩放：适应屏幕</string>
+    <string name="scale_fill">缩放：填充屏幕</string>
+    <string name="scale_100">缩放：1:1 (可平移)</string>
+    <string name="clipboard_received">已从远程复制到剪贴板</string>
+    <string name="clipboard_sent">本地剪贴板已发送到远程</string>
+    <string name="clipboard_unavailable">剪贴板不可用</string>
+    <string name="err_no_host">请先填写主机地址</string>
+</resources>

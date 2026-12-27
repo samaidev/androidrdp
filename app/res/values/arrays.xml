@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="resolutions">
+        <item>1280x720 (推荐)</item>
+        <item>1920x1080 (电视)</item>
+        <item>1600x900</item>
+        <item>1024x768</item>
+        <item>800x600</item>
+    </string-array>
+    <string-array name="resolution_values">
+        <item>1280x720</item>
+        <item>1920x1080</item>
+        <item>1600x900</item>
+        <item>1024x768</item>
+        <item>800x600</item>
+    </string-array>
+
+    <string-array name="color_depths">
+        <item>32 位 (推荐)</item>
+        <item>24 位</item>
+        <item>16 位 (低带宽)</item>
+    </string-array>
+    <string-array name="color_values">
+        <item>32</item>
+        <item>24</item>
+        <item>16</item>
+    </string-array>
+
+    <string-array name="security_modes">
+        <item>自动协商 (推荐)</item>
+        <item>NLA / CredSSP</item>
+        <item>仅 TLS 加密</item>
+        <item>标准 RDP 安全 (老系统)</item>
+    </string-array>
+
+    <string-array name="scale_modes">
+        <item>适应屏幕</item>
+        <item>填充屏幕</item>
+        <item>1:1 原始大小</item>
+    </string-array>
+
+    <string-array name="touch_modes">
+        <item>直接触控</item>
+        <item>指针 (触控板式)</item>
+    </string-array>
+</resources>

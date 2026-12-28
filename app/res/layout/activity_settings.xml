@@ -38,6 +38,13 @@
             android:checked="true" />
 
         <Button
+            android:id="@+id/btnDebugLog"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="@string/view_debug_log" />
+
+        <Button
             android:id="@+id/btnSettingsBack"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

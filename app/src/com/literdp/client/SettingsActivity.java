@@ -1,6 +1,8 @@
 package com.literdp.client;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.os.Bundle;
 import android.view.View;
 import android.widget.AdapterView;
@@ -66,5 +68,54 @@ public class SettingsActivity extends Activity {
                 finish();
             }
         });
+        findViewById(R.id.btnDebugLog).setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                showDebugLog();
+            }
+        });
+    }
+
+    private void showDebugLog() {
+        String crash = DebugLog.readCrashFile(this);
+        String content = DebugLog.dump();
+        if (crash != null) {
+            content = "===== 崩溃日志 =====\n" + crash + "\n\n===== 运行日志 =====\n" + content;
+        }
+        if (content.trim().isEmpty()) {
+            content = getString(R.string.no_log);
+        }
+        android.widget.TextView tv = new android.widget.TextView(this);
+        tv.setText(content);
+        tv.setTextSize(11);
+        tv.setPadding(20, 20, 20, 20);
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.view_debug_log)
+                .setView(sv)
+                .setPositiveButton(R.string.copy_log, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        try {
+                            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                                    getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                                    "literdp-log", DebugLog.dump()));
+                            ToastHelper.show(SettingsActivity.this, R.string.log_copied);
+                        } catch (Throwable t) {
+                            DebugLog.e("复制日志失败", t);
+                        }
+                    }
+                })
+                .setNeutralButton(R.string.clear_log, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        DebugLog.clear();
+                        try {
+                            new java.io.File(getFilesDir(), "literdp-crash.log").delete();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 }

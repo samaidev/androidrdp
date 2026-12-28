@@ -38,6 +38,7 @@ public class DesktopActivity extends Activity implements RdpListener {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        DebugLog.d("进入会话页 id=" + getIntent().getLongExtra("id", -1));
         setContentView(R.layout.activity_desktop);
         store = new Store(this);
         long id = getIntent().getLongExtra("id", -1);
@@ -86,6 +87,9 @@ public class DesktopActivity extends Activity implements RdpListener {
         client = new RdpClient(cfg, this);
         desktopView.setClient(client);
         desktopView.setFrameSize(con.width, con.height);
+        DebugLog.d("发起连接 " + con.host + ":" + con.port + " 用户=" + con.username
+                + " 安全模式=" + con.securityMode + " " + con.width + "x" + con.height
+                + " " + con.colorDepth + "bpp");
         client.connect();
     }
 
@@ -253,6 +257,7 @@ public class DesktopActivity extends Activity implements RdpListener {
     }
 
     private void showProgress(String msg) {
+        if (isFinishing()) return;
         progressDialog = new AlertDialog.Builder(this)
                 .setTitle(R.string.app_name)
                 .setMessage(msg)
@@ -262,7 +267,10 @@ public class DesktopActivity extends Activity implements RdpListener {
 
     private void dismissProgress() {
         if (progressDialog != null) {
-            progressDialog.dismiss();
+            try {
+                progressDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
             progressDialog = null;
         }
     }
@@ -339,8 +347,10 @@ public class DesktopActivity extends Activity implements RdpListener {
     }
 
     public void onSessionEnded(final String reason) {
+        DebugLog.d("会话结束: " + reason);
         ui.post(new Runnable() {
             public void run() {
+                if (isFinishing()) return;
                 dismissProgress();
                 ToastHelper.show(DesktopActivity.this, reason);
                 if (!isFinishing()) finish();
@@ -349,12 +359,15 @@ public class DesktopActivity extends Activity implements RdpListener {
     }
 
     public void onError(final String message, final Throwable t) {
+        DebugLog.e("会话错误: " + message, t);
         ui.post(new Runnable() {
             public void run() {
+                if (isFinishing()) return;
                 dismissProgress();
+                String detail = message + "\n\n----- 调试日志 (末尾) -----\n" + tail(DebugLog.dump(), 2500);
                 new AlertDialog.Builder(DesktopActivity.this)
                         .setTitle(R.string.connection_error)
-                        .setMessage(message)
+                        .setMessage(detail)
                         .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
                             public void onClick(DialogInterface d, int w) {
                                 finish();
@@ -364,6 +377,11 @@ public class DesktopActivity extends Activity implements RdpListener {
                         .show();
             }
         });
+    }
+
+    private static String tail(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : "(前段截略)\n" + s.substring(s.length() - max);
     }
 
     // ---------- window/key ----------

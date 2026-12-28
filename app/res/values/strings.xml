@@ -37,6 +37,11 @@
     <string name="field_touch">默认触控模式</string>
     <string name="field_trust">信任所有证书 (NLA/TLS)</string>
     <string name="field_keep_on">会话中保持屏幕常亮</string>
+    <string name="view_debug_log">查看调试日志</string>
+    <string name="copy_log">复制日志</string>
+    <string name="clear_log">清空日志</string>
+    <string name="no_log">暂无日志</string>
+    <string name="log_copied">日志已复制到剪贴板</string>
     <string name="back">返回</string>
 
     <!-- 会话 -->

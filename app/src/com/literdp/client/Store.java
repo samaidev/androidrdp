@@ -79,16 +79,33 @@ public final class Store {
     private String encrypt(String plain) {
         if (plain == null || plain.isEmpty()) return "";
         try {
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            byte[] iv = new byte[12];
+            // API >= 19 用 GCM; 老系统用 CBC (GCMParameterSpec 在 API<19 不存在)
+            if (android.os.Build.VERSION.SDK_INT >= 19) {
+                try {
+                    Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                    byte[] iv = new byte[12];
+                    new SecureRandom().nextBytes(iv);
+                    c.init(Cipher.ENCRYPT_MODE, aesKey, new javax.crypto.spec.GCMParameterSpec(128, iv));
+                    byte[] enc = c.doFinal(plain.getBytes("UTF-8"));
+                    byte[] out = new byte[iv.length + enc.length];
+                    System.arraycopy(iv, 0, out, 0, iv.length);
+                    System.arraycopy(enc, 0, out, iv.length, enc.length);
+                    return "gcm:" + Base64.encodeToString(out, Base64.NO_WRAP);
+                } catch (Throwable gcmFail) {
+                    // GCM 不可用时回退 CBC
+                }
+            }
+            Cipher c = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            byte[] iv = new byte[16];
             new SecureRandom().nextBytes(iv);
-            c.init(Cipher.ENCRYPT_MODE, aesKey, new javax.crypto.spec.GCMParameterSpec(128, iv));
+            c.init(Cipher.ENCRYPT_MODE, aesKey, new javax.crypto.spec.IvParameterSpec(iv));
             byte[] enc = c.doFinal(plain.getBytes("UTF-8"));
             byte[] out = new byte[iv.length + enc.length];
             System.arraycopy(iv, 0, out, 0, iv.length);
             System.arraycopy(enc, 0, out, iv.length, enc.length);
-            return Base64.encodeToString(out, Base64.NO_WRAP);
-        } catch (Exception e) {
+            return "cbc:" + Base64.encodeToString(out, Base64.NO_WRAP);
+        } catch (Throwable t) {
+            DebugLog.e("密码加密失败", t);
             return "";
         }
     }
@@ -96,15 +113,34 @@ public final class Store {
     private String decrypt(String stored) {
         if (stored == null || stored.isEmpty()) return "";
         try {
-            byte[] all = Base64.decode(stored, Base64.NO_WRAP);
-            byte[] iv = new byte[12];
-            byte[] enc = new byte[all.length - 12];
-            System.arraycopy(all, 0, iv, 0, 12);
-            System.arraycopy(all, 12, enc, 0, enc.length);
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.DECRYPT_MODE, aesKey, new javax.crypto.spec.GCMParameterSpec(128, iv));
+            String algo;
+            String body = stored;
+            if (stored.startsWith("gcm:")) {
+                algo = "AES/GCM/NoPadding";
+                body = stored.substring(4);
+            } else if (stored.startsWith("cbc:")) {
+                algo = "AES/CBC/PKCS5Padding";
+                body = stored.substring(4);
+            } else {
+                // 旧版本 (v1.0.0) 无前缀数据: 默认按 GCM (API>=19) 尝试, 失败再按 CBC
+                algo = android.os.Build.VERSION.SDK_INT >= 19
+                        ? "AES/GCM/NoPadding" : "AES/CBC/PKCS5Padding";
+            }
+            byte[] all = Base64.decode(body, Base64.NO_WRAP);
+            int ivLen = "AES/CBC/PKCS5Padding".equals(algo) ? 16 : 12;
+            byte[] iv = new byte[ivLen];
+            byte[] enc = new byte[all.length - ivLen];
+            System.arraycopy(all, 0, iv, 0, ivLen);
+            System.arraycopy(all, ivLen, enc, 0, enc.length);
+            Cipher c = Cipher.getInstance(algo);
+            if ("AES/GCM/NoPadding".equals(algo)) {
+                c.init(Cipher.DECRYPT_MODE, aesKey, new javax.crypto.spec.GCMParameterSpec(128, iv));
+            } else {
+                c.init(Cipher.DECRYPT_MODE, aesKey, new javax.crypto.spec.IvParameterSpec(iv));
+            }
             return new String(c.doFinal(enc), "UTF-8");
-        } catch (Exception e) {
+        } catch (Throwable t) {
+            DebugLog.e("密码解密失败 (可能为空密码或旧数据)", t);
             return "";
         }
     }

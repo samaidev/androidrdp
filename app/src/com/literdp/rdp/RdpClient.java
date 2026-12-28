@@ -86,6 +86,28 @@ public final class RdpClient {
         this.orders = new Orders(fb, cache);
     }
 
+    /** 协议栈日志钩子 (由 Android 层注入; 纯 Java 测试环境保持 null)。 */
+    public interface LogSink {
+        void log(String level, String msg);
+    }
+
+    public static volatile LogSink logSink;
+
+    static void log(String msg) {
+        LogSink s = logSink;
+        if (s != null) s.log("I", "[RDP] " + msg);
+    }
+
+    static void logW(String msg) {
+        LogSink s = logSink;
+        if (s != null) s.log("W", "[RDP] " + msg);
+    }
+
+    static void logE(String msg, Throwable t) {
+        LogSink s = logSink;
+        if (s != null) s.log("E", "[RDP] " + msg + (t != null ? ": " + t : ""));
+    }
+
     public static final class Config {
         public String host;
         public int port = 3389;
@@ -140,8 +162,10 @@ public final class RdpClient {
     private void run() {
         try {
             handshake();
+            log("握手完成, 进入会话循环");
             readerLoop();
         } catch (Throwable t) {
+            logE("连接过程异常", t);
             if (running.get()) {
                 String msg = t.getMessage() == null ? t.toString() : t.getMessage();
                 listener.onError(msg, t);
@@ -153,11 +177,24 @@ public final class RdpClient {
     // ---------- handshake ----------
     private void handshake() throws IOException {
         setState(STATE_CONNECTING, cfg.host + ":" + cfg.port);
+        log("开始连接 " + cfg.host + ":" + cfg.port
+                + " 分辨率=" + cfg.width + "x" + cfg.height
+                + " 色深=" + cfg.colorDepth + "bpp 安全模式=" + cfg.securityMode);
         transport = new Transport();
-        transport.connect(cfg.host, cfg.port, 12000);
+        try {
+            transport.connect(cfg.host, cfg.port, 12000);
+        } catch (IOException e) {
+            logE("TCP 连接失败 " + cfg.host + ":" + cfg.port, e);
+            throw new IOException("TCP 连接失败: " + e.getMessage() + " (检查 IP/端口/网络可达性)");
+        }
+        log("TCP 已连接");
 
         setState(STATE_NEGOTIATING, "X.224 协商");
         int selectedProtocol = negotiate();
+        log("服务器选择协议: 0x" + Integer.toHexString(selectedProtocol)
+                + (selectedProtocol == Gcc.PROTOCOL_HYBRID ? " (NLA/CredSSP)"
+                : selectedProtocol == Gcc.PROTOCOL_SSL ? " (TLS)"
+                : " (标准 RDP 安全)"));
 
         if (selectedProtocol == Gcc.PROTOCOL_HYBRID || selectedProtocol == Gcc.PROTOCOL_HYBRID_EX) {
             setState(STATE_AUTHENTICATING, "NLA/CredSSP 认证");
@@ -228,18 +265,30 @@ public final class RdpClient {
     }
 
     private void doCredSsp() throws IOException {
-        transport.startTls(cfg.trustAll);
+        try {
+            transport.startTls(cfg.trustAll);
+        } catch (IOException e) {
+            logE("TLS 握手失败", e);
+            throw new IOException("TLS 握手失败: " + e.getMessage() + " (可在设置中尝试调整证书策略)");
+        }
+        log("TLS 已建立");
         credSsp = new CredSsp(cfg.host, cfg.username, cfg.domain, cfg.password, cfg.trustAll);
         credSsp.captureServerPublicKey(transport.getSslSocket());
+        log("已获取服务器公钥 " + (transport.getSslSocket() != null
+                ? transport.getSslSocket().getSession().getProtocol() : "?"));
         byte[] negotiateMsg = credSsp.createNegotiate();
         transport.write(credSsp.encodeTsRequest(negotiateMsg, null, null, false));
+        log("CredSSP: 已发送 NTLM NEGOTIATE");
         byte[] challengeTs = readTsRequest();
         credSsp.processChallenge(challengeTs);
+        log("CredSSP: 收到 NTLM CHALLENGE");
         byte[][] finals = credSsp.createFinalRequests();
         transport.write(finals[0]);
+        log("CredSSP: 已发送 AUTHENTICATE + pubKeyAuth");
         byte[] echo = readTsRequest();
         byte[] authInfo = credSsp.createAuthInfo(echo);
         transport.write(authInfo);
+        log("CredSSP: 服务器公钥校验通过, 已发送凭据");
         setState(STATE_AUTHENTICATING, "认证成功");
     }
 
@@ -282,6 +331,11 @@ public final class RdpClient {
         byte[] serverData = Gcc.readConferenceCreateResponse(gcs);
         Gcc.ServerGcc sg = Gcc.readServerDataBlocks(serverData, serverData.length);
         ioChannelId = sg.ioChannelId > 0 ? sg.ioChannelId : Mcs.MCS_GLOBAL_CHANNEL_ID;
+        log("GCC 解析完成: 服务器版本=0x" + Integer.toHexString(sg.serverVersion)
+                + " IO通道=" + ioChannelId
+                + " 加密方法=0x" + Integer.toHexString(sg.encryptionMethod)
+                + " serverRandom=" + (sg.serverRandom != null ? "有" : "无")
+                + " 静态通道=" + java.util.Arrays.toString(sg.channelNames));
 
         if (standardSecurity) {
             if (sg.serverRandom != null && sg.encryptionMethod != 0) {
@@ -310,6 +364,8 @@ public final class RdpClient {
             byte[] cjcf = readMcsPacket();
             Mcs.parseChannelJoinConfirm(cjcf);
         }
+        log("MCS 完成: userId=" + userId + " 通道加入成功 (io=" + ioChannelId
+                + ", cliprdr=" + cliprdrChannelId + ")");
     }
 
     private byte[] readMcsPacket() throws IOException {
@@ -427,6 +483,8 @@ public final class RdpClient {
         Stream s = p.s;
         switch (p.pduType) {
             case PDU_TYPE_DEMAND_ACTIVE: {
+                log("收到 Demand-Active (shareId=0x" + Integer.toHexString(caps.shareId)
+                        + "), 发送 Confirm-Active 与最终化序列");
                 caps.parseDemandActive(s);
                 caps.desktopWidth = cfg.width;
                 caps.desktopHeight = cfg.height;
@@ -440,6 +498,9 @@ public final class RdpClient {
             }
             case PDU_TYPE_DATA:
                 handleDataPdu(s);
+                break;
+            case 0xF: // license-ish unexpected
+                logW("收到未预期的慢速 PDU 类型 0xF");
                 break;
             case PDU_TYPE_DEACTIVATE_ALL:
                 setState(STATE_CAPS, "服务器停用会话");
@@ -461,7 +522,10 @@ public final class RdpClient {
                 handleUpdate(s);
                 break;
             case DATA_PDU_TYPE_FONT_MAP:
-                if (!sessionActive) sessionActive = true;
+                if (!sessionActive) {
+                    sessionActive = true;
+                    log("收到 FontMap, 会话激活");
+                }
                 break;
             case DATA_PDU_TYPE_POINTER:
                 handlePointer(s);
@@ -961,12 +1025,14 @@ public final class RdpClient {
                     }
                 }
             } catch (IOException e) {
+                logW("读取中断: " + e);
                 if (running.get()) {
                     shutdownInternal("连接已断开: " + e.getMessage());
                 }
                 return;
             } catch (Exception e) {
                 // single malformed PDU: continue
+                logW("单个 PDU 解析异常已跳过: " + e);
             }
         }
     }

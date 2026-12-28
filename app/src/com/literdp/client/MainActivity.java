@@ -69,6 +69,7 @@ public class MainActivity extends Activity {
     }
 
     private void connectTo(Store.Connection con) {
+        DebugLog.d("点击连接: " + con.name + " -> " + con.host + ":" + con.port + " (id=" + con.id + ")");
         if (con.host == null || con.host.trim().isEmpty()) {
             ToastHelper.show(this, R.string.err_no_host);
             return;

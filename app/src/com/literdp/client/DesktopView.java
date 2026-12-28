@@ -41,12 +41,13 @@ public final class DesktopView extends View {
     private final PointF pan = new PointF(0, 0);
     private final Paint cursorPaint = new Paint();
     private int[] cursorPixels;
+    private Bitmap cursorBitmap;
     private int cursorW, cursorH;
     private final PointF cursorPos = new PointF(100, 100); // remote coords (pointer mode)
     private boolean cursorVisible;
 
-    private final GestureDetector gestures;
-    private final ScaleGestureDetector scaleGestures;
+    private GestureDetector gestures;
+    private ScaleGestureDetector scaleGestures;
     private boolean pinchActive;
     private boolean draggingViewport;
     private final PointF lastPanTouch = new PointF();
@@ -59,10 +60,20 @@ public final class DesktopView extends View {
 
     public DesktopView(Context context) {
         super(context);
+        init();
+    }
+
+    /** XML 布局实例化必须使用此构造器 (否则 InflateException 闪退)。 */
+    public DesktopView(Context context, android.util.AttributeSet attrs) {
+        super(context, attrs);
+        init();
+    }
+
+    private void init() {
         cursorPaint.setAntiAlias(true);
-        gestures = new GestureDetector(context, new GestureListener());
+        gestures = new GestureDetector(getContext(), new GestureListener());
         gestures.setOnDoubleTapListener(new DoubleTapListener());
-        scaleGestures = new ScaleGestureDetector(context, new ScaleListener());
+        scaleGestures = new ScaleGestureDetector(getContext(), new ScaleListener());
         setFocusable(true);
         setFocusableInTouchMode(true);
     }
@@ -72,10 +83,14 @@ public final class DesktopView extends View {
     }
 
     public void setFrameSize(int w, int h) {
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096) {
+            DebugLog.w("异常会话分辨率 " + w + "x" + h + ", 回退 1280x720", null);
+            w = 1280;
+            h = 720;
+        }
         fbWidth = w;
         fbHeight = h;
         if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
-            Bitmap old = bitmap;
             bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             invalidate();
         }
@@ -96,10 +111,11 @@ public final class DesktopView extends View {
     }
 
     public void setCursor(int[] argb, int w, int h, int x, int y, boolean visible) {
-        if (argb != null) {
+        if (argb != null && w > 0 && h > 0) {
             cursorPixels = argb;
             cursorW = w;
             cursorH = h;
+            cursorBitmap = Bitmap.createBitmap(argb, w, h, Bitmap.Config.ARGB_8888);
         }
         cursorVisible = visible;
         if (x >= 0) {
@@ -180,11 +196,10 @@ public final class DesktopView extends View {
         if (bitmap == null) return;
         canvas.drawColor(0xFF101010);
         canvas.drawBitmap(bitmap, drawMatrix, null);
-        if (cursorVisible && cursorPixels != null && touchMode == TOUCH_POINTER) {
-            Bitmap cb = Bitmap.createBitmap(cursorPixels, cursorW, cursorH, Bitmap.Config.ARGB_8888);
+        if (cursorVisible && cursorBitmap != null && touchMode == TOUCH_POINTER) {
             float[] pt = {cursorPos.x, cursorPos.y};
             drawMatrix.mapPoints(pt);
-            canvas.drawBitmap(cb, pt[0], pt[1], cursorPaint);
+            canvas.drawBitmap(cursorBitmap, pt[0], pt[1], cursorPaint);
         }
     }
 

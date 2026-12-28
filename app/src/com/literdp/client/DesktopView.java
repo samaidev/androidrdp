@@ -242,8 +242,9 @@ public final class DesktopView extends View {
     // ---------- touch handling ----------
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
-        scaleGestures.onTouchEvent(ev);
-        gestures.onTouchEvent(ev);
+        try {
+            scaleGestures.onTouchEvent(ev);
+            gestures.onTouchEvent(ev);
         int action = ev.getActionMasked();
         switch (action) {
             case MotionEvent.ACTION_POINTER_DOWN:
@@ -276,6 +277,9 @@ public final class DesktopView extends View {
                 }
                 draggingViewport = false;
                 break;
+        }
+        } catch (Throwable t) {
+            DebugLog.e("触摸处理失败", t);
         }
         return true;
     }
@@ -325,17 +329,21 @@ public final class DesktopView extends View {
         }
 
         public void onLongPress(MotionEvent e) {
-            if (e.getPointerCount() > 1 || scaleGestures.isInProgress()) return;
-            float[] p = toRemote(e.getX(), e.getY());
-            lastRemote.set(p[0], p[1]);
-            if (touchMode == TOUCH_POINTER) {
-                p = new float[]{cursorPos.x, cursorPos.y};
+            try {
+                if (e.getPointerCount() > 1 || scaleGestures.isInProgress()) return;
+                float[] p = toRemote(e.getX(), e.getY());
+                lastRemote.set(p[0], p[1]);
+                if (touchMode == TOUCH_POINTER) {
+                    p = new float[]{cursorPos.x, cursorPos.y};
+                }
+                // 长按 = 右键
+                mouseMove(p[0], p[1]);
+                mouseButton(RdpClientHelper.PTR_BUTTON2_DOWN, p[0], p[1]);
+                mouseButton(RdpClientHelper.PTR_BUTTON2_UP, p[0], p[1]);
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            } catch (Throwable t) {
+                DebugLog.e("长按右键失败", t);
             }
-            // 长按 = 右键
-            mouseMove(p[0], p[1]);
-            mouseButton(RdpClientHelper.PTR_BUTTON2_DOWN, p[0], p[1]);
-            mouseButton(RdpClientHelper.PTR_BUTTON2_UP, p[0], p[1]);
-            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
         }
 
         public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
@@ -367,17 +375,21 @@ public final class DesktopView extends View {
         }
 
         public boolean onSingleTapConfirmed(MotionEvent e) {
-            if (scaleGestures.isInProgress()) return true;
-            float[] p;
-            if (touchMode == TOUCH_POINTER) {
-                p = new float[]{cursorPos.x, cursorPos.y};
-            } else {
-                p = toRemote(e.getX(), e.getY());
+            try {
+                if (scaleGestures.isInProgress()) return true;
+                float[] p;
+                if (touchMode == TOUCH_POINTER) {
+                    p = new float[]{cursorPos.x, cursorPos.y};
+                } else {
+                    p = toRemote(e.getX(), e.getY());
+                }
+                lastRemote.set(p[0], p[1]);
+                mouseMove(p[0], p[1]);
+                mouseButton(RdpClientHelper.PTR_BUTTON1_DOWN, p[0], p[1]);
+                mouseButton(RdpClientHelper.PTR_BUTTON1_UP, p[0], p[1]);
+            } catch (Throwable t) {
+                DebugLog.e("单击失败", t);
             }
-            lastRemote.set(p[0], p[1]);
-            mouseMove(p[0], p[1]);
-            mouseButton(RdpClientHelper.PTR_BUTTON1_DOWN, p[0], p[1]);
-            mouseButton(RdpClientHelper.PTR_BUTTON1_UP, p[0], p[1]);
             return true;
         }
     }

@@ -14,6 +14,8 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import com.literdp.rdp.RdpClient;
@@ -34,12 +36,45 @@ public class DesktopActivity extends Activity implements RdpListener {
     private AlertDialog progressDialog;
     private boolean ctrlLatch, altLatch, shiftLatch, winLatch;
     private Button btnCtrl, btnAlt, btnShift, btnWin;
+    private ScrollView logOverlayBox;
+    private TextView logOverlayText;
+    private boolean logVisible;
+
+    /** 每 800ms 刷新: 进度框显示日志末尾; 悬浮日志层实时滚动。 */
+    private final Runnable logTicker = new Runnable() {
+        public void run() {
+            try {
+                if (isFinishing()) return;
+                if (progressDialog != null) {
+                    progressDialog.setMessage(getString(R.string.connecting)
+                            + "\n\n----- 实时日志 -----\n" + tail(DebugLog.dump(), 900));
+                }
+                if (logVisible && logOverlayText != null) {
+                    logOverlayText.setText(tail(DebugLog.dump(), 6000));
+                }
+            } catch (Throwable ignored) {
+            }
+            ui.postDelayed(this, 800);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            initSession();
+        } catch (Throwable t) {
+            DebugLog.e("会话页初始化异常", t);
+            if (!DebugUi.showFatal(this, "会话页初始化失败", t)) {
+                finish();
+            }
+        }
+    }
+
+    private void initSession() {
         DebugLog.d("进入会话页 id=" + getIntent().getLongExtra("id", -1));
         setContentView(R.layout.activity_desktop);
+        DebugLog.d("布局加载完成");
         store = new Store(this);
         long id = getIntent().getLongExtra("id", -1);
         con = null;
@@ -50,6 +85,7 @@ public class DesktopActivity extends Activity implements RdpListener {
             }
         }
         if (con == null) {
+            DebugLog.w("未找到连接 id=" + id, null);
             finish();
             return;
         }
@@ -63,6 +99,7 @@ public class DesktopActivity extends Activity implements RdpListener {
             desktopView.setTouchMode(DesktopView.TOUCH_POINTER);
         }
 
+        DebugLog.d("工具条创建");
         setupToolbar();
         showProgress(getString(R.string.connecting));
 
@@ -91,6 +128,42 @@ public class DesktopActivity extends Activity implements RdpListener {
                 + " 安全模式=" + con.securityMode + " " + con.width + "x" + con.height
                 + " " + con.colorDepth + "bpp");
         client.connect();
+        DebugLog.d("连接线程已启动");
+        ui.removeCallbacks(logTicker);
+        ui.post(logTicker);
+    }
+
+    /** 显示/隐藏会话内实时日志悬浮层。 */
+    private void toggleLogOverlay() {
+        try {
+            android.view.ViewGroup content = (android.view.ViewGroup)
+                    findViewById(android.R.id.content);
+            if (logOverlayBox == null) {
+                logOverlayText = new TextView(this);
+                logOverlayText.setTextColor(0xFF9FE09F);
+                logOverlayText.setTextSize(9);
+                logOverlayText.setTypeface(android.graphics.Typeface.MONOSPACE);
+                logOverlayBox = new ScrollView(this);
+                logOverlayBox.setBackgroundColor(0xD8000000);
+                logOverlayBox.addView(logOverlayText);
+                logOverlayBox.setPadding(8, 8, 8, 8);
+            }
+            logVisible = !logVisible;
+            if (logVisible) {
+                if (logOverlayBox.getParent() == null) {
+                    android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                            (int) (240 * getResources().getDisplayMetrics().density));
+                    content.addView(logOverlayBox, lp);
+                }
+                logOverlayBox.setVisibility(View.VISIBLE);
+                logOverlayText.setText(tail(DebugLog.dump(), 6000));
+            } else {
+                logOverlayBox.setVisibility(View.GONE);
+            }
+        } catch (Throwable t) {
+            DebugLog.e("日志层切换失败", t);
+        }
     }
 
     private void setupToolbar() {
@@ -172,6 +245,11 @@ public class DesktopActivity extends Activity implements RdpListener {
                 Prefs.setScaleMode(DesktopActivity.this, mode);
                 ToastHelper.show(DesktopActivity.this,
                         mode == 0 ? R.string.scale_fit : (mode == 1 ? R.string.scale_fill : R.string.scale_100));
+            }
+        });
+        addToolButton("日志", new View.OnClickListener() {
+            public void onClick(View v) {
+                toggleLogOverlay();
             }
         });
         addToolButton("📋", new View.OnClickListener() {
@@ -279,8 +357,13 @@ public class DesktopActivity extends Activity implements RdpListener {
     public void onStateChanged(final int state, final String detail) {
         ui.post(new Runnable() {
             public void run() {
-                if (progressDialog != null && state != RdpClient.STATE_ACTIVE) {
-                    progressDialog.setMessage(stateMessage(state) + (detail.isEmpty() ? "" : "\n" + detail));
+                try {
+                    if (progressDialog != null && state != RdpClient.STATE_ACTIVE) {
+                        progressDialog.setMessage(stateMessage(state)
+                                + (detail == null || detail.isEmpty() ? "" : "\n" + detail));
+                    }
+                } catch (Throwable t) {
+                    DebugLog.e("状态回调失败", t);
                 }
             }
         });
@@ -301,7 +384,13 @@ public class DesktopActivity extends Activity implements RdpListener {
     public void onFrameUpdated(final int l, final int t, final int r, final int b) {
         ui.post(new Runnable() {
             public void run() {
-                desktopView.updateRegion(client.fb.pixels, l, t, r, b);
+                try {
+                    if (client != null && desktopView != null) {
+                        desktopView.updateRegion(client.fb.pixels, l, t, r, b);
+                    }
+                } catch (Throwable t2) {
+                    DebugLog.e("画面更新失败 rect=" + l + "," + t + "," + r + "," + b, t2);
+                }
             }
         });
     }
@@ -310,7 +399,13 @@ public class DesktopActivity extends Activity implements RdpListener {
                           final int[] argb, final int w, final int h, final boolean visible) {
         ui.post(new Runnable() {
             public void run() {
-                desktopView.setCursor(argb, w, h, x, y, visible);
+                try {
+                    if (desktopView != null) {
+                        desktopView.setCursor(argb, w, h, x, y, visible);
+                    }
+                } catch (Throwable t2) {
+                    DebugLog.e("光标更新失败", t2);
+                }
             }
         });
     }
@@ -322,7 +417,7 @@ public class DesktopActivity extends Activity implements RdpListener {
                     ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                     cm.setPrimaryClip(ClipData.newPlainText("rdp", text));
                     ToastHelper.show(DesktopActivity.this, R.string.clipboard_received);
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
             }
         });
@@ -427,6 +522,7 @@ public class DesktopActivity extends Activity implements RdpListener {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        ui.removeCallbacks(logTicker);
         if (client != null) client.disconnect("已退出");
     }
 }

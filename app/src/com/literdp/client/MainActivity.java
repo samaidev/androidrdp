@@ -24,6 +24,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            setupUi();
+        } catch (Throwable t) {
+            DebugUi.showFatal(this, "主界面初始化失败", t);
+        }
+    }
+
+    private void setupUi() {
         setContentView(R.layout.activity_main);
         store = new Store(this);
         adapter = new ConnectionAdapter();
@@ -34,12 +42,22 @@ public class MainActivity extends Activity {
         list.setEmptyView(empty);
         list.setOnItemClickListener(new android.widget.AdapterView.OnItemClickListener() {
             public void onItemClick(android.widget.AdapterView<?> parent, View view, int position, long id) {
-                connectTo(connections.get(position));
+                try {
+                    connectTo(connections.get(position));
+                } catch (Throwable t) {
+                    DebugUi.showFatal(MainActivity.this, "点击连接时出错", t);
+                }
             }
         });
         list.setOnItemLongClickListener(new android.widget.AdapterView.OnItemLongClickListener() {
             public boolean onItemLongClick(android.widget.AdapterView<?> parent, View view, int position, long id) {
-                showActions(position);
+                try {
+                    DebugLog.d("长按连接项 position=" + position);
+                    showActions(position);
+                } catch (Throwable t) {
+                    DebugLog.e("长按菜单失败", t);
+                    ToastHelper.show(MainActivity.this, "长按菜单出错: " + t);
+                }
                 return true;
             }
         });
@@ -60,7 +78,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        reload();
+        try {
+            reload();
+        } catch (Throwable t) {
+            DebugUi.showFatal(this, "加载连接列表失败", t);
+        }
     }
 
     private void reload() {
@@ -77,6 +99,7 @@ public class MainActivity extends Activity {
         store.touch(con);
         Intent it = new Intent(this, DesktopActivity.class);
         it.putExtra("id", con.id);
+        DebugLog.d("启动会话页");
         startActivity(it);
     }
 

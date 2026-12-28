@@ -39,6 +39,14 @@ public final class Transport {
 
     public boolean isTls() { return tls; }
 
+    /** 读超时(毫秒), 0=无限阻塞。握手期设短超时避免"永久卡住"。 */
+    public void setReadTimeout(int ms) {
+        try {
+            socket.setSoTimeout(ms);
+        } catch (Exception ignored) {
+        }
+    }
+
     /** Wrap the already-connected socket with TLS. */
     public void startTls(boolean trustAll) throws IOException {
         SSLContext ctx;

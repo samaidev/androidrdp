@@ -77,9 +77,12 @@ public class SettingsActivity extends Activity {
 
     private void showDebugLog() {
         String crash = DebugLog.readCrashFile(this);
+        String fileLog = DebugLog.dumpFile();
         String content = DebugLog.dump();
         if (crash != null) {
             content = "===== 崩溃日志 =====\n" + crash + "\n\n===== 运行日志 =====\n" + content;
+        } else if (fileLog != null) {
+            content = "===== 文件日志(含上次运行) =====\n" + fileLog + "\n\n===== 本次内存日志 =====\n" + content;
         }
         if (content.trim().isEmpty()) {
             content = getString(R.string.no_log);

@@ -65,6 +65,7 @@ public final class RdpClient {
     private int ioChannelId = Mcs.MCS_GLOBAL_CHANNEL_ID;
     private int cliprdrChannelId = -1;
     private volatile boolean sessionActive;
+    private int bitmapUpdates;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile boolean clipboardEnabled;
     private String remoteClipboardText = "";
@@ -149,6 +150,43 @@ public final class RdpClient {
         listener.onSessionEnded(reason);
     }
 
+    /** 握手看门狗: 35 秒仍未激活则强制断开并报错, 避免"永久卡住无提示"。 */
+    private void startHandshakeWatchdog() {
+        Thread wd = new Thread(new Runnable() {
+            public void run() {
+                long deadline = System.currentTimeMillis() + 35000;
+                try {
+                    while (System.currentTimeMillis() < deadline) {
+                        if (!running.get() || sessionActive) return;
+                        Thread.sleep(500);
+                    }
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (running.get() && !sessionActive) {
+                    logE("握手超时: 35 秒内未完成, 最后状态=" + stateName(lastState), null);
+                    shutdownInternal("连接超时 (服务器无响应), 请查看日志定位卡住的步骤");
+                }
+            }
+        }, "rdp-watchdog");
+        wd.setDaemon(true);
+        wd.start();
+    }
+
+    private volatile int lastState = -1;
+
+    private static String stateName(int s) {
+        switch (s) {
+            case STATE_CONNECTING: return "TCP";
+            case STATE_NEGOTIATING: return "X.224协商";
+            case STATE_AUTHENTICATING: return "认证";
+            case STATE_MCS: return "MCS";
+            case STATE_CAPS: return "能力/登录";
+            case STATE_ACTIVE: return "活动";
+            default: return "?";
+        }
+    }
+
     private void closeTransport() {
         try {
             if (transport != null) transport.close();
@@ -156,6 +194,8 @@ public final class RdpClient {
     }
 
     private void setState(int state, String detail) {
+        lastState = state;
+        log("状态: " + stateName(state) + (detail == null || detail.isEmpty() ? "" : " - " + detail));
         listener.onStateChanged(state, detail);
     }
 
@@ -181,6 +221,7 @@ public final class RdpClient {
                 + " 分辨率=" + cfg.width + "x" + cfg.height
                 + " 色深=" + cfg.colorDepth + "bpp 安全模式=" + cfg.securityMode);
         transport = new Transport();
+        transport.setReadTimeout(20000); // 握手期 20 秒读超时, 卡住会报错而不是永久等待
         try {
             transport.connect(cfg.host, cfg.port, 12000);
         } catch (IOException e) {
@@ -188,6 +229,7 @@ public final class RdpClient {
             throw new IOException("TCP 连接失败: " + e.getMessage() + " (检查 IP/端口/网络可达性)");
         }
         log("TCP 已连接");
+        startHandshakeWatchdog();
 
         setState(STATE_NEGOTIATING, "X.224 协商");
         int selectedProtocol = negotiate();
@@ -582,6 +624,12 @@ public final class RdpClient {
     }
 
     private void handleBitmapUpdate(Stream s) {
+        bitmapUpdates++;
+        if (bitmapUpdates == 1) {
+            log("收到第一帧位图更新, 开始显示画面");
+        } else if (bitmapUpdates % 100 == 0) {
+            log("已接收 " + bitmapUpdates + " 帧位图更新");
+        }
         try {
             if (s.remaining() < 2) return;
             int numRects = s.u16();
@@ -1005,6 +1053,19 @@ public final class RdpClient {
 
     // ---------- reader loop ----------
     private void readerLoop() {
+        transport.setReadTimeout(0); // 会话期恢复无限等待 (由看门狗/断线处理)
+        log("进入会话数据循环");
+        final long activeAt = System.currentTimeMillis();
+        Thread noFrameWatch = new Thread(new Runnable() {
+            public void run() {
+                try { Thread.sleep(15000); } catch (InterruptedException e) { return; }
+                if (running.get() && bitmapUpdates == 0) {
+                    logW("会话已激活 15 秒但仍未收到任何画面数据 (可能仅黑屏); 请查看后续日志");
+                }
+            }
+        }, "rdp-noframe-watch");
+        noFrameWatch.setDaemon(true);
+        noFrameWatch.start();
         while (running.get() && sessionActive) {
             try {
                 int[] h = readSdin();
@@ -1023,6 +1084,11 @@ public final class RdpClient {
                             handleSlowpathPdu(p);
                         }
                     }
+                }
+            } catch (java.io.InterruptedIOException e) {
+                // 读超时: 会话中长时间无数据, 属正常; 但连续超时说明链路异常
+                if (running.get() && sessionActive) {
+                    logW("会话读取超时 (20 秒无数据), 继续等待...");
                 }
             } catch (IOException e) {
                 logW("读取中断: " + e);

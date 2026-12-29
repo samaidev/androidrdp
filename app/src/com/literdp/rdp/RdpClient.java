@@ -355,16 +355,22 @@ public final class RdpClient {
 
         byte[] resp = readMcsPacket();
         Stream rs = new Stream(resp, resp.length);
-        rs.pos = 7;
+        rs.pos = 3; // TPKT 已剥离; body = [X224 DT(3)] + MCS 数据
         int tag = Stream.u16be(rs.data, rs.pos);
         rs.pos += 2;
         int[] l = Ber.decodeLength(rs.data, rs.pos);
         rs.pos = l[1];
         if (tag != Mcs.MCS_TYPE_CONNECT_RESPONSE) throw new IOException("MCS: 响应类型错误");
-        int result = rs.u8();
-        rs.u8(); // calledConnectId
+        int resTag = rs.u8(); // 0x0A enumerated
+        int resLen = rs.u8();
+        int result = (resLen > 0) ? rs.u8() : 0;
+        rs.u8(); // 0x02 integer (calledConnectId)
+        int cLen = rs.u8();
+        rs.skip(cLen);
+        rs.u8(); // 0x30 SEQUENCE tag (domainParameters)
         int[] dp = Ber.decodeLength(rs.data, rs.pos);
         rs.pos = dp[1] + dp[0];
+        rs.u8(); // 0x04 OCTET STRING tag (userData)
         int[] os = Ber.decodeLength(rs.data, rs.pos);
         rs.pos = os[1];
         byte[] gccResp = new byte[os[0]];
@@ -408,6 +414,25 @@ public final class RdpClient {
         }
         log("MCS 完成: userId=" + userId + " 通道加入成功 (io=" + ioChannelId
                 + ", cliprdr=" + cliprdrChannelId + ")");
+
+        // 标准 RDP 安全: 发送 Client Random (RSA 加密, SEC_EXCHANGE_PKT)
+        if (standardSecurity && sec != null && sec.encryptionMethod != 0) {
+            if (license == null) {
+                license = new LicensePdu(sec, sg.serverCert);
+            }
+            byte[] blob = license.encryptWithServerKey(sec.clientRandom);
+            if (blob != null) {
+                Stream s = new Stream(blob.length + 16);
+                s.w16(RdpSec.SEC_EXCHANGE_PKT);
+                s.w16(0);
+                s.w32(blob.length);
+                s.writeBytes(blob);
+                sendMcsData(s.trim());
+                log("已发送 Client Random 交换包 (" + blob.length + "B)");
+            } else {
+                logW("服务器证书缺失, 无法发送 Client Random 交换包");
+            }
+        }
     }
 
     private byte[] readMcsPacket() throws IOException {
@@ -423,7 +448,7 @@ public final class RdpClient {
         int total = Stream.u16be(tpkt, 2);
         int xlen = total - 4;
         byte[] body = transport.readFully(xlen);
-        int p = 7; // TPKT(4)+X224(3)
+        int p = 3; // body 已剥离 TPKT: [X224 DT(3)] + MCS
         if ((body[p] & 0xFF) != Mcs.MCS_SDIN) {
             // ignore unexpected MCS PDU (e.g., disconnected) - treat as fatal only if channel closed
             throw new IOException("预期 MCS 数据指示，收到 0x" + Integer.toHexString(body[p] & 0xFF));
@@ -845,7 +870,7 @@ public final class RdpClient {
         s.w16(PDU_TYPE_CONFIRM_ACTIVE | 0x10);
         s.w16(userId);
         s.writeBytes(body);
-        sendMcsData(s.trim());
+        sendOnIoChannel(s.trim(), RdpSec.SEC_ENCRYPT);
     }
 
     private void sendSynchronize() throws IOException {
@@ -856,7 +881,7 @@ public final class RdpClient {
         s.w16(userId);
         s.w16(1);        // messageType = SYNC
         s.w16(userId);   // targetUser
-        sendMcsData(s.trim());
+        sendOnIoChannel(s.trim(), RdpSec.SEC_ENCRYPT);
     }
 
     private void sendControl(int action) throws IOException {
@@ -868,7 +893,7 @@ public final class RdpClient {
         s.w16(action);      // CTRLACTION_COOPERATE=1 / GRANT=2
         s.w16(0);           // controlId
         s.w32(SHARE_ID);
-        sendMcsData(s.trim());
+        sendOnIoChannel(s.trim(), RdpSec.SEC_ENCRYPT);
     }
 
     private void sendFontList() throws IOException {
@@ -878,7 +903,8 @@ public final class RdpClient {
         body.w16(0); // totalNumFonts
         body.w32(0x00000007); // FONTLIST_FIRST | FONTLIST_LAST
         body.w32(0);          // entrySize
-        sendMcsData(ioPdu(DATA_PDU_TYPE_FONT_LIST, DATA_PDU_TYPE_FONT_LIST, body.trim()));
+        sendOnIoChannel(ioPdu(DATA_PDU_TYPE_FONT_LIST, DATA_PDU_TYPE_FONT_LIST, body.trim()),
+                RdpSec.SEC_ENCRYPT);
     }
 
     public void sendInputSynchronize(int toggleFlags) {
@@ -923,10 +949,7 @@ public final class RdpClient {
     private void flushInput() {
         byte[] body = inputEvents.finish();
         if (body == null) return;
-        try {
-            sendMcsData(ioPdu(DATA_PDU_TYPE_INPUT, DATA_PDU_TYPE_INPUT, body));
-        } catch (IOException ignored) {
-        }
+        sendOnIoChannel(ioPdu(DATA_PDU_TYPE_INPUT, DATA_PDU_TYPE_INPUT, body), RdpSec.SEC_ENCRYPT);
     }
 
     private void sendShutdown() {
@@ -949,23 +972,27 @@ public final class RdpClient {
 
     private void sendOnIoChannel(byte[] data, int secFlags) {
         try {
-            Stream s = new Stream(data.length + 16);
-            boolean encrypt = standardSecurity && sec != null && sec.encryptionMethod != 0
-                    && (secFlags & RdpSec.SEC_ENCRYPT) != 0;
-            if (encrypt) {
-                byte[] mac = sec.macSignature(sec.signKey(), data, 0, data.length);
+            boolean std = standardSecurity && sec != null && sec.encryptionMethod != 0;
+            if (std) {
+                // 标准 RDP 安全: security header + RC4 加密
+                Stream s = new Stream(data.length + 16);
+                boolean encrypt = (secFlags & RdpSec.SEC_ENCRYPT) != 0;
                 s.w16(secFlags);
                 s.w16(0);
-                s.writeBytes(mac);
-                byte[] enc = data.clone();
-                sec.encrypt(enc, 0, enc.length);
-                s.writeBytes(enc);
+                if (encrypt) {
+                    byte[] mac = sec.macSignature(sec.signKey(), data, 0, data.length);
+                    s.writeBytes(mac);
+                    byte[] enc = data.clone();
+                    sec.encrypt(enc, 0, enc.length);
+                    s.writeBytes(enc);
+                } else {
+                    s.writeBytes(data);
+                }
+                sendMcsData(s.trim());
             } else {
-                s.w16(secFlags);
-                s.w16(0);
-                s.writeBytes(data);
+                // TLS/NLA: 无 security header
+                sendMcsData(data);
             }
-            sendMcsData(s.trim());
         } catch (Exception ignored) {
         }
     }

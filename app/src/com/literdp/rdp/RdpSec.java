@@ -14,6 +14,7 @@ public final class RdpSec {
     public static final int SEC_LICENSE_PKT = 0x0080;
     public static final int SEC_LICENSE_ENCRYPT_CS = 0x0200;
     public static final int SEC_LICENSE_ENCRYPT_SC = 0x0200;
+    public static final int SEC_ENCRYPT_SC = 0x0200;
 
     public static final int ENCRYPTION_METHOD_40BIT = 0x00000001;
     public static final int ENCRYPTION_METHOD_128BIT = 0x00000002;
@@ -27,6 +28,8 @@ public final class RdpSec {
         java.util.Arrays.fill(PAD2, (byte) 0x5C);
     }
     private static final byte[] SALT40 = { (byte) 0xD1, (byte) 0x26, (byte) 0x9E };
+
+    public boolean serverMode; // 服务器方向密钥 (mock/服务端用)
 
     public byte[] clientRandom = new byte[32];
     public byte[] serverRandom; // from GCC server security data
@@ -93,8 +96,14 @@ public final class RdpSec {
         System.arraycopy(saltedHash(masterSecret, single((byte) 'B', (byte) 'B'), serverRandom, clientRandom), 0, blob, 16, 16);
         System.arraycopy(saltedHash(masterSecret, single((byte) 'C', (byte) 'C', (byte) 'C'), serverRandom, clientRandom), 0, blob, 32, 16);
         System.arraycopy(blob, 0, signKey, 0, 16);
-        decryptKey = md5_16_32_32(slice(blob, 16, 16), clientRandom, serverRandom);
-        encryptKey = md5_16_32_32(slice(blob, 32, 16), clientRandom, serverRandom);
+        if (serverMode) {
+            // 服务器: encrypt=blob[16], decrypt=blob[32]
+            encryptKey = md5_16_32_32(slice(blob, 16, 16), clientRandom, serverRandom);
+            decryptKey = md5_16_32_32(slice(blob, 32, 16), clientRandom, serverRandom);
+        } else {
+            decryptKey = md5_16_32_32(slice(blob, 16, 16), clientRandom, serverRandom);
+            encryptKey = md5_16_32_32(slice(blob, 32, 16), clientRandom, serverRandom);
+        }
         applyStrength();
         decryptUpdateKey = decryptKey.clone();
         encryptUpdateKey = encryptKey.clone();

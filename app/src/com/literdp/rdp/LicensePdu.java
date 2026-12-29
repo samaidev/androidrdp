@@ -31,6 +31,34 @@ public final class LicensePdu {
     public byte[] macSaltKey = new byte[16];
     public byte[] licensingEncryptionKey = new byte[16];
 
+    /** 服务器 RSA 公钥原始加密 (modexp, 无填充, rdesktop 兼容的字节序约定)。 */
+    public byte[] encryptWithServerKey(byte[] plain) {
+        if (serverModulus == null || serverExponent == null) return null;
+        try {
+            // serverModulus 已是大端 (parseServerCert 转换过), 不再反转
+            java.math.BigInteger n = new java.math.BigInteger(1, serverModulus);
+            java.math.BigInteger e = new java.math.BigInteger(1, reverse(serverExponent));
+            java.math.BigInteger m = new java.math.BigInteger(1, reverse(plain));
+            java.math.BigInteger res = m.modPow(e, n);
+            byte[] be = res.toByteArray();
+            int start = (be.length > 1 && be[0] == 0) ? 1 : 0;
+            int blen = be.length - start;
+            byte[] blob = new byte[serverModulus.length];
+            for (int i = 0; i < blen && i < blob.length; i++) {
+                blob[i] = be[be.length - 1 - i];
+            }
+            return blob;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static byte[] reverse(byte[] d) {
+        byte[] out = new byte[d.length];
+        for (int i = 0; i < d.length; i++) out[i] = d[d.length - 1 - i];
+        return out;
+    }
+
     public LicensePdu(RdpSec sec, byte[] serverCert) {
         this.sec = sec;
         new SecureRandom().nextBytes(premaster);

@@ -183,12 +183,13 @@ public class SmokeTest {
         byte[] data = new byte[200];
         for (int i = 0; i < data.length; i++) data[i] = (byte) i;
         byte[] pkt = Mcs.buildSendDataRequest(1017, 1003, data, 0, data.length);
-        check("MCS TPKT len", Stream.u16be(pkt, 2) == pkt.length - 4);
-        int[] h = Mcs.parseSendDataIndication(pkt, pkt.length);
+        check("MCS TPKT len", Stream.u16be(pkt, 2) == pkt.length); // RFC1006: 长度含头
+        byte[] bodyOnly = Arrays.copyOfRange(pkt, 4, pkt.length);
+        int[] h = Mcs.parseSendDataIndication(bodyOnly, bodyOnly.length);
         check("MCS SDIN parse", h[0] == 1003 && h[2] == 200 && (h[1] + h[2]) <= pkt.length);
         boolean same = true;
         for (int i = 0; i < 200; i++) {
-            if (pkt[h[1] + i] != data[i]) {
+            if (bodyOnly[h[1] + i] != data[i]) {
                 same = false;
                 break;
             }

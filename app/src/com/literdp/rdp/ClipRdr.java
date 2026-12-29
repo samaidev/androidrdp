@@ -16,6 +16,10 @@ public final class ClipRdr {
     public static final int CB_TEMP_DIRECTORY = 0x0006;
     public static final int CB_FORMAT_LIST_REQUEST = 0x0007;
 
+    // msgFlags
+    public static final int CB_RESPONSE_OK = 0x0001;
+    public static final int CB_RESPONSE_FAIL = 0x0002;
+
     // format ids
     public static final int CF_UNICODETEXT = 13;
     public static final int CF_TEXT = 1;
@@ -43,36 +47,26 @@ public final class ClipRdr {
         return new int[]{msgType, msgFlags, dataLen, off + 8};
     }
 
-    /** CB_FORMAT_LIST announce (text formats). */
+    /**
+     * CB_FORMAT_LIST: 告知对端“本端剪贴板现有这些格式”。
+     * 使用标准的短格式名列表: uint32 格式号数组, 以 0 结尾 (4 字节对齐)。
+     * 之前用的长格式名写法长度字段和内容对不上, Windows 解析失败, 剪贴板实际上一直没生效。
+     */
     public static byte[] buildFormatList(boolean longNames) {
-        if (longNames) {
-            // nameLen is bytes of UTF-16 name
-            Stream s = new Stream(64);
-            s.w32(CF_UNICODETEXT);       // formatId
-            s.w16("UnicodeText".length() * 2); // formatNameLen (bytes, wchar)
-            s.writeUtf16Nul("UnicodeText");
-            s.w32(0); // formatId (0 = end)
-            byte[] body = s.trim();
-            // trailing pad to 4-byte multiple
-            int pad = (4 - (body.length % 4)) % 4;
-            byte[] out = new byte[body.length + pad];
-            System.arraycopy(body, 0, out, 0, body.length);
-            return build(CB_FORMAT_LIST, 0, out);
-        } else {
-            Stream s = new Stream(16);
-            s.w32(CF_UNICODETEXT); // formatId
-            s.w16(CF_TEXT);        // second format? CF_TEXT
-            s.w32(0);              // end marker
-            byte[] body = s.trim();
-            int pad = (4 - (body.length % 4)) % 4;
-            byte[] out = new byte[body.length + pad];
-            System.arraycopy(body, 0, out, 0, body.length);
-            return build(CB_FORMAT_LIST, 0, out);
-        }
+        Stream s = new Stream(8);
+        s.w32(CF_UNICODETEXT);
+        s.w32(0);
+        return build(CB_FORMAT_LIST, 0, s.trim());
     }
 
+    /** CB_FORMAT_DATA_RESPONSE: 文本数据 (UTF-16LE, 以 0 结尾)。flags 必须是 CB_RESPONSE_OK。 */
     public static byte[] buildFormatDataResponse(byte[] text) {
-        return build(CB_FORMAT_DATA_RESPONSE, 0x0002 | 0x0001, text); // CB_RESPONSE_OK flag=1? status: 1=ok
+        return build(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, text);
+    }
+
+    /** CB_FORMAT_DATA_RESPONSE: 取不到数据时回失败, 避免对端拿到空内容。 */
+    public static byte[] buildFormatDataFail() {
+        return build(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, null);
     }
 
     public static byte[] buildFormatDataRequest(int formatId) {
@@ -82,7 +76,11 @@ public final class ClipRdr {
     }
 
     public static byte[] buildFormatListResponse() {
-        return build(CB_FORMAT_LIST_RESPONSE, 0, null);
+        return build(CB_FORMAT_LIST_RESPONSE, CB_RESPONSE_OK, null);
+    }
+
+    public static byte[] buildFormatListRequest() {
+        return build(CB_FORMAT_LIST_REQUEST, 0, null);
     }
 
     public static byte[] buildMonitorReady() {

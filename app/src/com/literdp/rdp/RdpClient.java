@@ -1667,6 +1667,21 @@ public final class RdpClient {
     }
 
     // ---------- clipboard ----------
+    /** 剪贴板通道是否就绪 (MONITOR_READY 之后)。 */
+    public boolean isClipboardReady() {
+        return clipboardEnabled && cliprdrChannelId > 0;
+    }
+
+    /** 告知远程电脑: 本机(TV)剪贴板现在有文字, 可以来取 (Windows 随即会发 DATA_REQUEST, 由 onRequestClipboardText 提供内容)。 */
+    public void sendLocalClipboardList() {
+        if (!isClipboardReady()) return;
+        try {
+            sendChannelData(cliprdrChannelId, ClipRdr.buildFormatList(false));
+            log("剪贴板: 已通知远程本机剪贴板有新文本");
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void handleCliprdr(Stream s) {
         try {
             int[] h = ClipRdr.parseHeader(s.data, s.pos, s.remaining());
@@ -1677,45 +1692,47 @@ public final class RdpClient {
             int dataPos = h[3];
             switch (msgType) {
                 case ClipRdr.CB_MONITOR_READY:
-                    sendChannelData(cliprdrChannelId, ClipRdr.buildFormatList(true));
+                    // 只表示通道就绪; 不在这里主动发格式列表, 免得一连上就把电视剪贴板内容覆盖到电脑上
                     clipboardEnabled = true;
+                    log("剪贴板通道就绪");
                     break;
-                case ClipRdr.CB_FORMAT_LIST:
-                    // server announced formats; if CF_UNICODETEXT, request data
+                case ClipRdr.CB_FORMAT_LIST: {
+                    // 远程剪贴板内容变了: 解析短格式名列表 (uint32 格式号, 0 结尾), 看有没有 Unicode 文本
                     boolean hasText = false;
                     int p = dataPos;
-                    while (p + 4 <= dataPos + dataLen) {
+                    int end = dataPos + dataLen;
+                    while (p + 4 <= end) {
                         int formatId = Stream.u32(s.data, p);
                         if (formatId == 0) break;
                         if (formatId == ClipRdr.CF_UNICODETEXT) hasText = true;
-                        // long format names: skip name
                         p += 4;
-                        if ((flags & 0x0002) != 0) { // ASCII names? short list
-                            break;
-                        }
-                        // find name terminator (UTF-16 double null) - nameLen field precedes in longNames mode
-                        // our announce used long names; server may use short. Parse defensively:
-                        if (p + 4 > dataPos + dataLen) break;
-                        int nameLen = Stream.u16(s.data, p);
-                        p += 2 + nameLen;
-                    }
-                    if (hasText) {
-                        sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataRequest(ClipRdr.CF_UNICODETEXT));
                     }
                     sendChannelData(cliprdrChannelId, ClipRdr.buildFormatListResponse());
+                    if (hasText) {
+                        // 自动向远程要文本 → DATA_RESPONSE 里会回调 onClipboardText 写入电视剪贴板
+                        sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataRequest(ClipRdr.CF_UNICODETEXT));
+                    }
                     break;
+                }
                 case ClipRdr.CB_FORMAT_DATA_REQUEST: {
                     if (dataPos + 4 <= s.length) {
                         int formatId = Stream.u32(s.data, dataPos);
                         if (formatId == ClipRdr.CF_UNICODETEXT) {
                             byte[] text = listener.onRequestClipboardText();
-                            if (text == null) text = new byte[0];
-                            sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataResponse(text));
+                            if (text == null || text.length <= 2) {
+                                sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataFail());
+                            } else {
+                                sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataResponse(text));
+                                log("剪贴板: 已发送本机文本给远程 (" + (text.length - 2) / 2 + " 字)");
+                            }
+                        } else {
+                            sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataFail());
                         }
                     }
                     break;
                 }
                 case ClipRdr.CB_FORMAT_DATA_RESPONSE: {
+                    if ((flags & ClipRdr.CB_RESPONSE_OK) == 0) break;
                     if (dataLen > 1) {
                         int chars = dataLen / 2;
                         StringBuilder sb = new StringBuilder(chars);
@@ -1725,6 +1742,7 @@ public final class RdpClient {
                             sb.append((char) c);
                         }
                         remoteClipboardText = sb.toString();
+                        log("剪贴板: 收到远程文本 " + remoteClipboardText.length() + " 字");
                         listener.onClipboardText(remoteClipboardText);
                     }
                     break;

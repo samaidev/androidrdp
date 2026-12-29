@@ -49,6 +49,15 @@ public class DesktopActivity extends Activity implements RdpListener {
     private Button btnCtrl, btnAlt, btnShift, btnWin, btnCursor, btnQuality;
     private TextView latencyText;
     private String lastLatencyStr;
+    // 剪贴板双向同步: 电视 ↔ 远程电脑
+    private ClipboardManager clipboardMgr;
+    private volatile String lastRemoteClipText;
+    private final ClipboardManager.OnPrimaryClipChangedListener clipListener =
+            new ClipboardManager.OnPrimaryClipChangedListener() {
+                public void onPrimaryClipChanged() {
+                    onLocalClipboardChanged();
+                }
+            };
     private boolean reconnecting;
     /** 合并帧刷新: 同一时刻最多排一个 UI 刷新任务, 始终显示最新帧, 不会积压延迟。 */
     private boolean framePosted;
@@ -203,6 +212,13 @@ public class DesktopActivity extends Activity implements RdpListener {
         startConnection();
         ui.removeCallbacks(logTicker);
         ui.post(logTicker);
+        // 监听电视剪贴板变化: 电视上复制了文字自动同步到电脑
+        try {
+            clipboardMgr = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboardMgr != null) clipboardMgr.addPrimaryClipChangedListener(clipListener);
+        } catch (Throwable t) {
+            DebugLog.e("剪贴板监听注册失败", t);
+        }
     }
 
     /** 按当前画质档位建立 RDP 连接 (切换画质时也复用)。 */
@@ -662,23 +678,50 @@ public class DesktopActivity extends Activity implements RdpListener {
         });
     }
 
+    private String readLocalClipboardText() {
+        try {
+            ClipboardManager cm = clipboardMgr != null ? clipboardMgr
+                    : (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) return null;
+            ClipData cd = cm.getPrimaryClip();
+            if (cd == null || cd.getItemCount() <= 0) return null;
+            CharSequence text = cd.getItemAt(0).coerceToText(this);
+            return text == null ? null : text.toString();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 电视剪贴板内容变了 (用户在电视上复制了文字): 自动通知远程电脑更新剪贴板。 */
+    private void onLocalClipboardChanged() {
+        try {
+            String text = readLocalClipboardText();
+            if (text == null || text.isEmpty()) return;
+            // 是刚从电脑同步过来的内容, 不要回传, 避免两边来回弹
+            if (text.equals(lastRemoteClipText)) return;
+            if (client != null && client.isClipboardReady()) {
+                client.sendLocalClipboardList();
+                DebugLog.d("剪贴板: 电视端复制了文字(" + text.length() + "字), 已同步给电脑");
+            }
+        } catch (Throwable t) {
+            DebugLog.e("剪贴板同步失败", t);
+        }
+    }
+
+    /** 菜单“粘贴”按钮: 把电视剪贴板里的文字推给电脑, 电脑上直接 Ctrl+V 即可。 */
     private void pasteFromLocal() {
         try {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            ClipData cd = cm.getPrimaryClip();
-            if (cd != null && cd.getItemCount() > 0) {
-                CharSequence text = cd.getItemAt(0).coerceToText(this);
-                if (text != null && client != null) {
-                    byte[] utf16 = com.literdp.rdp.Ntlm.utf16(text.toString());
-                    byte[] payload = new byte[utf16.length + 2];
-                    System.arraycopy(utf16, 0, payload, 0, utf16.length);
-                    if (client.getCliprdrChannelId() > 0) {
-                        client.sendChannelData(client.getCliprdrChannelId(),
-                                com.literdp.rdp.ClipRdr.buildFormatDataResponse(payload));
-                        ToastHelper.show(this, R.string.clipboard_sent);
-                    }
-                }
+            String text = readLocalClipboardText();
+            if (text == null || text.isEmpty()) {
+                ToastHelper.show(this, "电视剪贴板里没有文字");
+                return;
             }
+            if (client == null || !client.isClipboardReady()) {
+                ToastHelper.show(this, "剪贴板通道还没就绪, 请稍等再试");
+                return;
+            }
+            client.sendLocalClipboardList();
+            ToastHelper.show(this, "已送到电脑剪贴板，在电脑上按 Ctrl+V 粘贴");
         } catch (Exception e) {
             ToastHelper.show(this, R.string.clipboard_unavailable);
         }
@@ -789,12 +832,14 @@ public class DesktopActivity extends Activity implements RdpListener {
     }
 
     public void onClipboardText(final String text) {
+        lastRemoteClipText = text;
         ui.post(new Runnable() {
             public void run() {
                 try {
-                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    ClipboardManager cm = clipboardMgr != null ? clipboardMgr
+                            : (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                     cm.setPrimaryClip(ClipData.newPlainText("rdp", text));
-                    ToastHelper.show(DesktopActivity.this, R.string.clipboard_received);
+                    ToastHelper.show(DesktopActivity.this, "已把电脑上复制的内容同步到电视剪贴板");
                 } catch (Throwable ignored) {
                 }
             }
@@ -803,20 +848,15 @@ public class DesktopActivity extends Activity implements RdpListener {
 
     public byte[] onRequestClipboardText() {
         try {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            ClipData cd = cm.getPrimaryClip();
-            if (cd != null && cd.getItemCount() > 0) {
-                CharSequence text = cd.getItemAt(0).coerceToText(this);
-                if (text != null) {
-                    byte[] utf16 = com.literdp.rdp.Ntlm.utf16(text.toString());
-                    byte[] out = new byte[utf16.length + 2];
-                    System.arraycopy(utf16, 0, out, 0, utf16.length);
-                    return out;
-                }
-            }
+            String text = readLocalClipboardText();
+            if (text == null || text.isEmpty()) return null;
+            byte[] utf16 = com.literdp.rdp.Ntlm.utf16(text);
+            byte[] out = new byte[utf16.length + 2];
+            System.arraycopy(utf16, 0, out, 0, utf16.length);
+            return out;
         } catch (Exception ignored) {
         }
-        return new byte[0];
+        return null;
     }
 
     public void onSessionEnded(final String reason) {
@@ -933,6 +973,10 @@ public class DesktopActivity extends Activity implements RdpListener {
         super.onDestroy();
         ui.removeCallbacks(logTicker);
         SessionHolder.clear(this);
+        try {
+            if (clipboardMgr != null) clipboardMgr.removePrimaryClipChangedListener(clipListener);
+        } catch (Throwable ignored) {
+        }
         if (current == this) {
             current = null;
             DebugServer.setScreenSource(null);

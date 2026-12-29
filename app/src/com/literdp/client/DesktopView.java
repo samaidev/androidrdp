@@ -125,7 +125,7 @@ public final class DesktopView extends View {
                 for (int cx = 0; cx < cols; cx++) {
                     int tw = Math.min(TILE, w - cx * TILE);
                     int th = Math.min(TILE, h - cy * TILE);
-                    tiles[cy * cols + cx] = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+                    tiles[cy * cols + cx] = Bitmap.createBitmap(tw, th, Bitmap.Config.RGB_565);
                 }
             }
             invalidate();

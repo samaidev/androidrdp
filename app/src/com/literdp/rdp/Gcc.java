@@ -36,6 +36,7 @@ public final class Gcc {
         public byte[] serverCert; // raw certificate blob
         public int ioChannelId = 1003;
         public int channelCount;
+        public int[] channelIds;
         public String[] channelNames;
         public int[] channelOptions;
     }
@@ -46,34 +47,47 @@ public final class Gcc {
         // ConnectData
         perWriteChoice(s, 0);
         perWriteObjectIdentifier(s);
-        // connectPDU length = userData length + 14
-        s.w16be(userDataBlocks.length + 14);
+        // connectPDU length = userData length + 14 (PER 长度: >=128 时首字节置 0x80)
+        int cduLen = userDataBlocks.length + 14;
+        if (cduLen < 128) s.w8(cduLen);
+        else s.w16be(cduLen | 0x8000);
         // ConnectGCCPDU
         perWriteChoice(s, 0);
         perWriteSelection(s, 0x08);
-        // conferenceName numeric "1"
-        s.w8(0x10); // length 1 + '1'
-        s.w8('1');
-        s.w8(0); // padding
-        // UserData: one set, choice 0xC0 (h221NonStandard)
+        // conferenceName numeric "1": choice/length=1, digit bits, flags/termination
+        s.w8(0x00);
+        s.w8(0x10);
+        s.w8(0x00);
+        // UserData: one set, value present + choice 0xC0 (h221NonStandard)
         s.w8(0x01); // number of sets
-        s.w8(0xC0); // choice
+        s.w8(0xC0); // present | CHOICE h221NonStandard (1)
+        s.w8(0x00); // h221NonStandard length = 4 (0 + minimum 4)
         s.writeBytes(new byte[]{'D', 'u', 'c', 'a'}); // h221 key, client-to-server
         // userData octet string with 0 length prefix
         perWriteOctetString(s, userDataBlocks, 0);
         return s.trim();
     }
 
+    /** PER 长度域: <0x80 单字节; 10xxxxxx xx 两字节表单; (11xxxxxx 为分片, RDP 不用). */
+    public static int readPerLength(Stream s) {
+        int b = s.u8();
+        if (b < 0x80) return b;
+        if ((b & 0x40) == 0) {
+            int lo = s.u8();
+            return ((b & 0x3F) << 8) | lo;
+        }
+        throw new IllegalArgumentException("PER fragmented length unsupported");
+    }
+
     /** Parse the server GCC Connect Response userData (ConferenceCreateResponse). */
     public static byte[] readConferenceCreateResponse(Stream s) {
-        // ConnectGCCPDU: choice 0 (conferenceCreateResponse), then statusCode etc.
-        // Simplified PER parse: skip choice, result, number-of-sets, h221 key "McDn"
-        s.skip(1); // choice
-        s.skip(1); // result
-        s.skip(1); // number of sets
-        s.skip(4); // h221NonStandard "McDn"
-        int len = s.u16(); // userData length (0-prefixed octet string)
-        if ((len & 0x8000) != 0) len = s.u16(); // long form
+        // ConnectData: choice(1) + OID(1+5) + connectPDU length(PER)
+        s.skip(1 + 1 + 5);
+        readPerLength(s); // connectPDU length (忽略)
+        // ConnectGCCPDU: choice(1) nodeID(2) tagLen(1) tag(1) result(1) setCount(1)
+        //                keyPresent/keyChoice(1) h221Len(1) "McDn"(4)
+        s.skip(1 + 2 + 3 + 1 + 2 + 4);
+        int len = readPerLength(s);
         return s.readBytes(len);
     }
 
@@ -101,8 +115,8 @@ public final class Gcc {
         s.w32(RDP_VERSION_5_PLUS);       // version
         s.w16(width);                    // desktopWidth
         s.w16(height);                   // desktopHeight
-        s.w16(0x0100);                   // colorDepth (8bpp, ignored)
-        s.w16(0x0400);                   // SASSequence (Ctrl+Alt+Del sequence)
+        s.w16(0xCA01);                   // colorDepth = RNS_UD_COLOR_8BPP (MUST)
+        s.w16(0xAA03);                   // SASSequence
         s.w32(0x00000409);               // keyboardLayout (en-US)
         s.w32(2600);                     // clientBuild
         // clientName: 32 bytes UTF-16 null-terminated, max 15 chars
@@ -114,21 +128,17 @@ public final class Gcc {
         s.w32(0);                        // keyboardSubType
         s.w32(12);                       // keyboardFunctionKeys
         s.zeros(64);                     // imeFileName
-        s.w16(0x0100);                   // postBeta2ColorDepth (8bpp)
+        s.w16(0xCA01);                   // postBeta2ColorDepth = RNS_UD_COLOR_8BPP
         s.w16(1);                        // clientProductID
         s.w32(0);                        // serialNumber
-        s.w16(colorDepth);               // highColorDepth
-        s.w16(colorDepth >= 32 ? 0x000F : (colorDepth >= 24 ? 0x0007 : 0x0003)); // supportedColorDepths
+        s.w16(colorDepth >= 24 ? 0x0018 : (colorDepth >= 16 ? 0x0010 : 0x000F)); // highColorDepth (15/16/24)
+        s.w16(colorDepth >= 32 ? 0x000F : (colorDepth >= 24 ? 0x0007 : 0x0003)); // supportedColorDepths (含 32bpp 支持位 0x8)
         s.w16(RNS_UD_CS_SUPPORT_ERRINFO_PDU | (colorDepth >= 32 ? RNS_UD_CS_WANT_32BPP_SESSION : 0)); // earlyCapabilityFlags
         s.zeros(64);                     // clientDigProductId
-        s.w8(1);                         // connectionType (1 = modem? 7 = high speed LAN)
+        s.w8(0);                         // connectionType (忽略: 未置 VALID_CONNECTION_TYPE)
         s.w8(0);                         // pad1octet
         s.w32(selectedProtocol);         // serverSelectedProtocol
-        s.w32(0);                        // desktopPhysicalWidth
-        s.w32(0);                        // desktopPhysicalHeight
-        s.w16(0);                        // desktopOrientation
-        s.w32(100);                      // desktopScaleFactor
-        s.w32(100);                      // deviceScaleFactor
+        // 标准 216 字节 CS_CORE 到此结束 (不带可选的物理尺寸/缩放字段)
         int len = s.pos - start - 4;
         Stream.w16At(s.data, start + 2, len + 4);
     }
@@ -158,8 +168,8 @@ public final class Gcc {
     private static void writeClientNetworkData(Stream s, int channelCount,
                                                String[] channelNames, int[] channelOptions) {
         int start = s.pos;
-        writeBlockHeader(s, CS_NET, 5 + channelCount * 12);
-        s.w16(channelCount);
+        writeBlockHeader(s, CS_NET, 4 + channelCount * 12);
+        s.w32(channelCount); // channelCount 为 4 字节
         for (int i = 0; i < channelCount; i++) {
             byte[] name = new byte[8];
             byte[] nb = (channelNames[i]).getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
@@ -198,14 +208,9 @@ public final class Gcc {
                 g.ioChannelId = s.u16();
                 int count = s.u16();
                 g.channelCount = count;
-                g.channelNames = new String[count];
-                g.channelOptions = new int[count];
+                g.channelIds = new int[count];
                 for (int i = 0; i < count; i++) {
-                    byte[] name = s.readBytes(8);
-                    int e = 0;
-                    while (e < 8 && name[e] != 0) e++;
-                    g.channelNames[i] = new String(name, 0, e, java.nio.charset.StandardCharsets.ISO_8859_1);
-                    g.channelOptions[i] = s.u32();
+                    g.channelIds[i] = s.u16(); // 服务端分配的静态通道 ID
                 }
             }
             s.seek(Math.min(endPos, s.length));
@@ -218,8 +223,7 @@ public final class Gcc {
     private static void perWriteSelection(Stream s, int v) { s.w8(v); }
 
     private static void perWriteObjectIdentifier(Stream s) {
-        // ITU-T T.124 (02/98) OID: 0.0.20.124.0.1? encoded: 0x00 0x05 0x00 0x14 0x7C 0x00 0x01
-        s.w8(0x00); // length 0? actually: (0) length of first two arcs packed
+        // PER OID: 长度 05, 内容 00 14 7c 00 01 = {0 0 20 124 0 1} (ITU-T T.124 02/98)
         s.w8(0x05);
         s.w16be(0x0014);
         s.w8(0x7C);

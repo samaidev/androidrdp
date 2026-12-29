@@ -66,8 +66,9 @@ public final class Ber {
 
     /** Write header, return position where content length must be patched (or -1 when single byte). */
     public static int writeHeader(Stream s, int tag, int len) {
+        // BER 高 tag 号形式: 先写高位字节 (0x7F), 再写低位 (0x65), 如 Connect-Initial = 7F 65
+        if ((tag & 0xFF00) != 0) s.w8((tag >> 8) & 0xFF);
         s.w8(tag & 0xFF);
-        if ((tag & 0xFF00) != 0) s.w8((tag >> 8) & 0xFF); // won't happen for our tags
         int at = s.pos;
         writeLength(s, len);
         return at;

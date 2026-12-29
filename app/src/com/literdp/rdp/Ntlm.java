@@ -90,10 +90,14 @@ public final class Ntlm {
         s.writeBytes(new byte[]{'N', 'T', 'L', 'M', 'S', 'S', 'P', 0});
         s.w32(1); // type 1
         s.w32(flags);
-        s.w16(0); s.w16(0); // domain len/max (not supplied)
-        s.w16(0); s.w16(0); // workstation
-        s.w16(0); s.w16(0); // version? OEM no; keep zero
-        s.w32(0); // no version struct
+        // DomainNameFields: Len(2) MaxLen(2) Offset(4)
+        s.w16(0); s.w16(0); s.w32(0);
+        // WorkstationFields: Len(2) MaxLen(2) Offset(4)
+        s.w16(0); s.w16(0); s.w32(0);
+        if ((flags & NEGOTIATE_VERSION) != 0) {
+            // Version: Major(1) Minor(1) Build(2) Reserved(3) NTLMRevision(1)
+            s.w8(10); s.w8(0); s.w16(19041); s.zeros(3); s.w8(15);
+        }
         return s.trim();
     }
 
@@ -112,7 +116,7 @@ public final class Ntlm {
             flags = s.u32();
             s.copyInto(serverChallenge, 0, 8);
             s.skip(8); // reserved
-            int tiLen = s.u16(); s.skip(2); int tiOff = s.u16();
+            int tiLen = s.u16(); s.skip(2); int tiOff = s.u32();
             targetInfo = (tiLen > 0) ? copyOfRange(m, tiOff, tiOff + tiLen) : null;
             return this;
         }
@@ -158,6 +162,7 @@ public final class Ntlm {
         public Rc4 serverSealRc4;   // continuous RC4 state for unsealing (recv)
         public int sendSeqNum = 0;
         public int recvSeqNum = 0;
+        public int flags;           // 协商后的 NTLMSSP flags (判断 KEY_EXCH)
     }
 
     public static AuthenticateResult buildAuthenticate(
@@ -258,10 +263,9 @@ public final class Ntlm {
         m.w32(f);
         int micPos = 0;
         if (sendVersion) {
-            // Version 10.0.19041 style
+            // Version: Major(1) Minor(1) Build(2) Reserved(3) NTLMRevision(1)
             m.w8(10); m.w8(0); m.w16(19041);
-            m.w8(0); m.w8(15); // build 15?
-            m.w8(0); m.w8(0); m.w8(64); // platform
+            m.zeros(3); m.w8(15);
         }
         if (useMic) {
             micPos = m.pos;
@@ -284,6 +288,7 @@ public final class Ntlm {
 
         AuthenticateResult r = new AuthenticateResult();
         r.message = message;
+        r.flags = f;
         r.clientSigningKey = md5(concat(exportedSessionKey, CLIENT_SIGN_MAGIC));
         r.serverSigningKey = md5(concat(exportedSessionKey, SERVER_SIGN_MAGIC));
         r.clientSealingKey = md5(concat(exportedSessionKey, CLIENT_SEAL_MAGIC));
@@ -294,7 +299,7 @@ public final class Ntlm {
     }
 
     private static void wField(Stream m, int len, int off) {
-        m.w16(len); m.w16(len); m.w16(off);
+        m.w16(len); m.w16(len); m.w32(off);
     }
 
     private static byte[] concat(byte[] a, byte[] b) {
@@ -306,6 +311,8 @@ public final class Ntlm {
 
     /** NTLM SEAL MAC + payload. Returns [mac || ciphertext]. */
     public static byte[] seal(AuthenticateResult r, byte[] plaintext) {
+        // MS-NLMP 3.4.3/3.4.4: 先用 RC4 流加密明文(SealState), 再用同一流的后续 8 字节加密 checksum
+        // (仅当协商了 NEGOTIATE_KEY_EXCH, CredSSP 与 Windows 均如此)。
         byte[] cipher = r.clientSealRc4.crypt(plaintext);
         byte[] tmp = new byte[4 + plaintext.length];
         tmp[0] = (byte) (r.sendSeqNum & 0xFF);
@@ -314,9 +321,14 @@ public final class Ntlm {
         tmp[3] = (byte) ((r.sendSeqNum >> 24) & 0xFF);
         System.arraycopy(plaintext, 0, tmp, 4, plaintext.length);
         byte[] cksum = hmacMd5(r.clientSigningKey, tmp);
+        byte[] ck8 = new byte[8];
+        System.arraycopy(cksum, 0, ck8, 0, 8);
+        if ((r.flags & NEGOTIATE_KEY_EXCH) != 0) {
+            ck8 = r.clientSealRc4.crypt(ck8);
+        }
         byte[] out = new byte[16 + cipher.length];
         out[0] = 0x01; out[1] = 0x00; out[2] = 0x00; out[3] = 0x00; // version 1
-        System.arraycopy(cksum, 0, out, 4, 8);
+        System.arraycopy(ck8, 0, out, 4, 8);
         out[12] = (byte) (r.sendSeqNum & 0xFF);
         out[13] = (byte) ((r.sendSeqNum >> 8) & 0xFF);
         out[14] = (byte) ((r.sendSeqNum >> 16) & 0xFF);

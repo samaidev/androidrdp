@@ -27,6 +27,13 @@ public final class Stream {
         length = len;
     }
 
+    /** 切片视图: 不复制数据, 读取区间 [off, off+len)。 */
+    public Stream(byte[] d, int off, int len) {
+        data = d;
+        pos = off;
+        length = off + len;
+    }
+
     // ---------- static read helpers ----------
     public static int u8(byte[] d, int p) { return d[p] & 0xFF; }
     public static int u16(byte[] d, int p) { return (d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8); }

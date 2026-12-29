@@ -5,23 +5,24 @@ package com.literdp.rdp;
  * Pure Java.
  */
 public final class InputEvents {
-    public static final int INPUT_EVENT_SYNC = 0;
-    public static final int INPUT_EVENT_MOUSE = 1;
-    public static final int INPUT_EVENT_SCANCODE = 4;
-    public static final int INPUT_EVENT_UNICODE = 5;
-    public static final int INPUT_EVENT_MOUSEX = 6;
+    // MS-RDPBCGR 2.2.8.1.1.3.1.1 Slow-Path Input Event messageType
+    public static final int INPUT_EVENT_SYNC = 0x0000;
+    public static final int INPUT_EVENT_SCANCODE = 0x0004;
+    public static final int INPUT_EVENT_UNICODE = 0x0005;
+    public static final int INPUT_EVENT_MOUSE = 0x8001;
+    public static final int INPUT_EVENT_MOUSEX = 0x8002;
 
-    // keyboard flags
-    public static final int KBD_RELEASE = 0x0100;
-    public static final int KBD_EXTENDED = 0x0200;
-    public static final int KBD_EXTENDED1 = 0x0400;
+    // keyboard flags (MS-RDPBCGR KBDFLAGS_*)
+    public static final int KBD_RELEASE = 0x8000;
+    public static final int KBD_EXTENDED = 0x0100;
+    public static final int KBD_EXTENDED1 = 0x0200;
 
     // pointer flags
     public static final int PTR_MOVE = 0x0800;
     public static final int PTR_DOWN = 0x8000;
-    public static final int PTR_BUTTON1 = 0x01;
-    public static final int PTR_BUTTON2 = 0x02;
-    public static final int PTR_BUTTON3 = 0x04;
+    public static final int PTR_BUTTON1 = 0x1000;
+    public static final int PTR_BUTTON2 = 0x2000;
+    public static final int PTR_BUTTON3 = 0x4000;
     public static final int PTR_WHEEL = 0x0200;
     public static final int PTR_HWHEEL = 0x0400;
     public static final int PTR_WHEEL_NEGATIVE = 0x0100;
@@ -66,14 +67,18 @@ public final class InputEvents {
     }
 
     public void addWheelEvent(int flags, int delta, int x, int y) {
+        // 滚轮是普通指针事件 (messageType = INPUT_EVENT_MOUSE 0x8001) + PTRFLAGS_WHEEL 标志位。
+        // 之前误用了 INPUT_EVENT_MOUSEX (0x8002, 需要额外的 POINTERX 字段), 服务器解析失败会直接
+        // 回 Error Info PDU (0x10d0) 并断开连接 —— 这就是“一滚轮就崩溃/断开”的根因。
+        int rotation = Math.abs(delta);
+        if (rotation > 0xFF) rotation = 0xFF;
         int wheelFlags = flags | PTR_WHEEL;
         if (delta < 0) wheelFlags |= PTR_WHEEL_NEGATIVE;
-        int encoded = delta & 0xFF;
-        if (delta < 0) encoded = 256 + delta;
+        wheelFlags |= (rotation & 0xFF);
         events.ensure(16);
         events.w32(0);
-        events.w16(INPUT_EVENT_MOUSEX);
-        events.w16(wheelFlags | ((encoded & 0xFF) << 8));
+        events.w16(INPUT_EVENT_MOUSE);
+        events.w16(wheelFlags);
         events.w16(x & 0xFFFF);
         events.w16(y & 0xFFFF);
         count++;

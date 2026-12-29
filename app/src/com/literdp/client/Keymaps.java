@@ -4,8 +4,10 @@ package com.literdp.client;
  * Android KeyEvent / ASCII to RDP (Set 1) scancode mapping.
  */
 public final class Keymaps {
-    public static final int KBD_RELEASE = 0x0100;
-    public static final int KBD_EXTENDED = 0x0200;
+    // MS-RDPBCGR keyboardFlags bits (TS_KEYBOARD_EVENT)
+    public static final int KBD_RELEASE = 0x8000;   // KBDFLAGS_RELEASE
+    public static final int KBD_EXTENDED = 0x0100;  // KBDFLAGS_EXTENDED
+    public static final int KBD_EXTENDED1 = 0x0200; // KBDFLAGS_EXTENDED1 (PAUSE)
 
     /** Returns scancode with extended bit, or -1 if unknown. */
     public static int scancodeForKeyCode(int keyCode) {

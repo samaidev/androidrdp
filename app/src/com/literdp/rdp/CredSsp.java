@@ -39,7 +39,17 @@ public final class CredSsp {
         Certificate[] certs = session.getPeerCertificates();
         X509Certificate cert = (X509Certificate) certs[0];
         try {
-            serverPublicKey = cert.getPublicKey().getEncoded(); // X.509 SubjectPublicKeyInfo
+            // MS-CSSP 3.1.5 绑定的是 SubjectPublicKeyInfo 中的 subjectPublicKey 子字段
+            // (BIT STRING 内容, 对 RSA 即 RSAPublicKey 的 DER), 不是整个 SPKI。
+            byte[] spki = cert.getPublicKey().getEncoded();
+            int[] top = Der.parseHeader(spki, 0, spki.length); // SEQUENCE
+            int p = top[2];
+            int[] alg = Der.parseHeader(spki, p, top[2] + top[1]); // AlgorithmIdentifier
+            p = alg[2] + alg[1];
+            int[] bits = Der.parseHeader(spki, p, top[2] + top[1]); // BIT STRING
+            if (bits[0] != 0x03 || bits[1] < 1) throw new IllegalStateException("not a BIT STRING");
+            serverPublicKey = new byte[bits[1] - 1]; // skip unused-bits octet
+            System.arraycopy(spki, bits[2] + 1, serverPublicKey, 0, serverPublicKey.length);
         } catch (Exception e) {
             throw new java.io.IOException("cannot read server public key", e);
         }
@@ -50,8 +60,8 @@ public final class CredSsp {
     public byte[] encodeTsRequest(byte[] negoToken, byte[] pubKeyAuth, byte[] authInfo, boolean withClientNonce) {
         // Build inner fields first to compute sizes
         int inner = 0;
-        // [0] version INTEGER
-        inner += Der.sizeOfInteger(TS_REQUEST_VERSION);
+        // [0] version INTEGER (EXPLICIT)
+        inner += Der.sizeOfContextualExplicit(0, Der.sizeOfInteger(TS_REQUEST_VERSION));
 
         if (negoToken != null) {
             // NegoData ::= SEQUENCE OF NegoDataItem{ [0] OCTET STRING }
@@ -70,13 +80,14 @@ public final class CredSsp {
         }
         byte[] innerBytes = new byte[Der.sizeOf(0x30, inner)];
         Stream s = new Stream(innerBytes);
+        Der.writeHeader(s, 0xA0, Der.sizeOfInteger(TS_REQUEST_VERSION));
         Der.writeInteger(s, TS_REQUEST_VERSION);
         if (negoToken != null) {
             int item = Der.sizeOf(0x30, Der.sizeOfContextualExplicit(0, Der.sizeOfOctetString(negoToken)));
-            Der.writeHeader(s, 0xA1, item);
+            int negoData = Der.sizeOf(0x30, item);
+            Der.writeHeader(s, 0xA1, negoData);
             Der.writeHeader(s, 0x30, item); // SEQUENCE OF (1 item)
-            int it = Der.sizeOfContextualExplicit(0, Der.sizeOfOctetString(negoToken));
-            Der.writeHeader(s, 0x30, it);
+            Der.writeHeader(s, 0x30, Der.sizeOfContextualExplicit(0, Der.sizeOfOctetString(negoToken)));
             Der.writeHeader(s, 0xA0, Der.sizeOfOctetString(negoToken));
             Der.writeOctetString(s, negoToken);
         }
@@ -112,14 +123,11 @@ public final class CredSsp {
             int[] h = Der.parseHeader(s.data, s.pos, s.length);
             s.pos = h[2] + h[1];
             int tag = h[0];
-            if (tag == 0x02) {
-                // integer content (bare, no explicit tag per spec it is [0] EXPLICIT; some impls inline)
-                version = (h[1] > 0) ? (s.data[h[2]] & 0xFF) : 0;
-                if (h[1] >= 2 && h[1] <= 4) {
-                    int v = 0;
-                    for (int i = 0; i < h[1]; i++) v = (v << 8) | (s.data[h[2] + i] & 0xFF);
-                    version = v;
-                }
+            if (tag == 0xA0 || tag == 0x02) {
+                // version: [0] EXPLICIT INTEGER (some impls send bare INTEGER)
+                int[] ih = (tag == 0xA0) ? Der.parseHeader(data, h[2], h[2] + h[1]) : h;
+                version = 0;
+                for (int i = 0; i < ih[1]; i++) version = (version << 8) | (data[ih[2] + i] & 0xFF);
             } else if (tag == 0xA1) {
                 // negoTokens: SEQUENCE OF NegoDataItem; NegoDataItem SEQUENCE { [0] OCTET STRING }
                 byte[] nd = new byte[h[1]];

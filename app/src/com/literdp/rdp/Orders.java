@@ -51,8 +51,13 @@ public final class Orders {
 
     /** Parse a block of orders (slowpath UPDATETYPE_ORDERS body). */
     public void parseOrders(Stream s) {
+        parseOrders(s, true);
+    }
+
+    /** Parse a block of orders; fastpath orders have no pad2Octets field. */
+    public void parseOrders(Stream s, boolean hasPad) {
         int numOrders = s.u16();
-        s.skip(2); // pad
+        if (hasPad) s.skip(2); // pad2Octets
         int orderType = 0;
         for (int i = 0; i < numOrders; i++) {
             int control = s.u8();

@@ -53,6 +53,130 @@ public final class RdpClient {
     private final Cache cache = new Cache();
     private final Orders orders;
     private final InputEvents inputEvents = new InputEvents();
+    // debug counters (read by DebugServer)
+    public volatile long dbgInputMouse = 0;
+    public volatile long dbgInputKey = 0;
+    public volatile long dbgInputWheel = 0;
+    public volatile String dbgLastInput = "";
+    public volatile boolean dbgSessionActive = false;
+    public volatile int dbgPointerPosX = -1;
+    public volatile int dbgPointerPosY = -1;
+    public volatile long dbgPointerUpdates = 0;
+    public volatile String dbgPointerKind = "";
+    public volatile int dbgKeyboardIndicators = -1;
+    public final java.util.Set<Integer> dbgDataPduTypes = java.util.Collections.synchronizedSet(new java.util.HashSet<Integer>());
+    public final java.util.Set<Integer> dbgFastpathCodes = java.util.Collections.synchronizedSet(new java.util.HashSet<Integer>());
+    public final java.util.Set<Integer> dbgPointerMsgTypes = java.util.Collections.synchronizedSet(new java.util.HashSet<Integer>());
+    private static final int DATA_PDU_TYPE_SET_KEYBOARD_INDICATORS = 0x03;
+    private static final int DATA_PDU_TYPE_REFRESH_RECT = 0x21;
+
+    // ---------- 网络延时探测 (按需): 菜单展开时才测, 收起即停; 每 ~1 秒发一个"刷新左上角 8x8 小方块"请求, 服务器回帧即得出往返延时 ----------
+    private volatile long probeSentNs;
+    private volatile boolean probeInFlight;
+    private volatile int dbgLatencyMs = -1;
+    private volatile int probeReplies;
+    private volatile boolean probeEnabled;
+    private final Object probeLock = new Object();
+    private Thread probeThread;
+
+    /** 最近一次测得的网络+服务器往返延时 (毫秒), -1 表示还没测到。 */
+    public int getLatencyMs() {
+        return dbgLatencyMs;
+    }
+
+    /** 菜单展开时开启延时测速, 收起时关闭 (关闭后不发任何探测包, 不占资源)。 */
+    public void setLatencyProbeEnabled(boolean on) {
+        if (probeEnabled == on) return;
+        probeEnabled = on;
+        if (on) {
+            dbgLatencyMs = -1; // 每次展开重新测
+            synchronized (probeLock) {
+                probeLock.notifyAll();
+            }
+        } else {
+            probeInFlight = false;
+        }
+    }
+
+    private void startLatencyProbe() {
+        if (probeThread != null) return;
+        probeThread = new Thread(new Runnable() {
+            public void run() {
+                while (running.get()) {
+                    if (!probeEnabled || !sessionActive) {
+                        synchronized (probeLock) {
+                            try {
+                                probeLock.wait(300);
+                            } catch (InterruptedException e) {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    try {
+                        // TS_REFRESH_RECT_PDU: numberOfAreas(1) + pad3Octets(3) + TS_RECTANGLE_16(8)
+                        Stream body = new Stream(20);
+                        body.w8(1);
+                        body.w8(0); body.w8(0); body.w8(0);
+                        body.w16(0); body.w16(0); body.w16(7); body.w16(7);
+                        probeInFlight = true;
+                        probeSentNs = System.nanoTime();
+                        sendOnIoChannel(ioPdu(PDU_TYPE_DATA, DATA_PDU_TYPE_REFRESH_RECT, body.trim()), RdpSec.SEC_ENCRYPT);
+                    } catch (Throwable ignored) {
+                    }
+                    // 等回帧: 期间一旦 handleBitmapUpdate 收到帧就会清掉 probeInFlight 并记下延时
+                    long deadline = System.currentTimeMillis() + 400;
+                    while (probeInFlight && running.get() && probeEnabled && System.currentTimeMillis() < deadline) {
+                        try {
+                            Thread.sleep(10);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                    boolean replied = !probeInFlight;
+                    probeInFlight = false;
+                    if (!replied && running.get() && sessionActive && probeEnabled) {
+                        // 服务器没回帧(或当时本来没画面变化): 用 TCP 握手估纯网络往返兜底
+                        int rtt = measureTcpRtt(cfg.host, cfg.port);
+                        if (rtt >= 0 && probeEnabled) dbgLatencyMs = rtt;
+                    }
+                    // 每隔约 1 秒测一次; 收起菜单后最多 100ms 内停止
+                    for (int i = 0; i < 10 && running.get() && probeEnabled; i++) {
+                        try {
+                            Thread.sleep(100);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }, "rdp-latency-probe");
+        probeThread.setDaemon(true);
+        probeThread.start();
+    }
+
+    /** 兜底测延时: 对 RDP 端口做一次 TCP 握手再立刻关闭, 时间≈纯网络往返 (只握手不发数据)。 */
+    private static int measureTcpRtt(String host, int port) {
+        if (host == null || host.isEmpty()) return -1;
+        long t0 = System.nanoTime();
+        java.net.Socket sk = new java.net.Socket();
+        try {
+            sk.connect(new java.net.InetSocketAddress(host, port), 800);
+            return (int) ((System.nanoTime() - t0) / 1000000);
+        } catch (Throwable ignored) {
+            return -1;
+        } finally {
+            try { sk.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    // 指针缓存 (服务端可能只发 cached pointer 引用)
+    private static final int PTR_CACHE_SIZE = 32;
+    private final int[][] ptrCacheArgb = new int[PTR_CACHE_SIZE][];
+    private final int[] ptrCacheW = new int[PTR_CACHE_SIZE];
+    private final int[] ptrCacheH = new int[PTR_CACHE_SIZE];
+    private final int[] ptrCacheHotX = new int[PTR_CACHE_SIZE];
+    private final int[] ptrCacheHotY = new int[PTR_CACHE_SIZE];
 
     private Transport transport;
     private RdpSec sec;
@@ -132,14 +256,68 @@ public final class RdpClient {
     // ---------- lifecycle ----------
     public void connect() {
         running.set(true);
+        startWriter();
         Thread t = new Thread(this::run, "rdp-connection");
         t.setDaemon(true);
         t.start();
     }
 
+    /** 独立发送线程: 所有业务 PDU 都在这里写 socket, 避免主线程 (触摸/按键) 写网络触发 NetworkOnMainThreadException。 */
+    private final java.util.concurrent.BlockingQueue<byte[]> outQueue =
+            new java.util.concurrent.LinkedBlockingQueue<byte[]>();
+    private volatile boolean writerRunning = false;
+    private Thread writerThread = null;
+
+    private synchronized void startWriter() {
+        if (writerRunning) return;
+        writerRunning = true;
+        writerThread = new Thread(new Runnable() {
+            public void run() {
+                while (writerRunning) {
+                    byte[] pkt;
+                    try {
+                        pkt = outQueue.take();
+                    } catch (InterruptedException ie) {
+                        break;
+                    }
+                    try {
+                        Transport tr = transport;
+                        if (tr != null) tr.write(pkt);
+                    } catch (Throwable e) {
+                        long n = dbgIoErrors.incrementAndGet();
+                        if (n <= 10 || (n % 100) == 0) logE("发送线程异常 #" + n, e);
+                    }
+                }
+            }
+        }, "rdp-writer");
+        writerThread.setDaemon(true);
+        writerThread.start();
+    }
+
+    private synchronized void stopWriter() {
+        writerRunning = false;
+        if (writerThread != null) {
+            writerThread.interrupt();
+            writerThread = null;
+        }
+        outQueue.clear();
+    }
+
+    private void drainOutput(long maxWaitMs) {
+        long deadline = System.currentTimeMillis() + maxWaitMs;
+        while (!outQueue.isEmpty() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(15);
+            } catch (InterruptedException e) {
+                break;
+            }
+        }
+    }
+
     public void disconnect(String reason) {
         if (!running.getAndSet(false)) return;
         sendShutdown();
+        drainOutput(200);
         closeTransport();
         listener.onSessionEnded(reason);
     }
@@ -191,6 +369,8 @@ public final class RdpClient {
         try {
             if (transport != null) transport.close();
         } catch (Exception ignored) {}
+        stopWriter();
+        probeInFlight = false;
     }
 
     private void setState(int state, String detail) {
@@ -279,7 +459,7 @@ public final class RdpClient {
         s.writeBytes(cookie);
         s.w8(0x01); // TYPE_RDP_NEG_REQ
         s.w8(0x00);
-        s.w16be(8);
+        s.w16(8); // length 为小端 (0x0008 -> 08 00)
         s.w32(requested);
         transport.write(s.trim());
 
@@ -287,17 +467,18 @@ public final class RdpClient {
         int len = Stream.u16be(tpkt, 2) - 4;
         byte[] cc = transport.readFully(len);
         int selected = Gcc.PROTOCOL_RDP;
-        if (len >= 12) {
-            int ccLi = cc[0] & 0xFF;
-            int tail = len - 1 - ccLi;
-            if (tail == 8) {
-                int negType = cc[len - 8] & 0xFF;
-                selected = Stream.u32(cc, len - 4);
-            } else if (tail == 5) {
-                int code = Stream.u32(cc, len - 4);
+        // CC TPDU 固定头: LI(1) + code(1) + dst(2) + src(2) + class(1) = 7 字节
+        // 之后是可选 variable part: RDP_NEG_RSP/TYPE(1) flags(1) length(2 小端) data(4)
+        int negOff = 7;
+        if (len >= negOff + 8) {
+            int negType = cc[negOff] & 0xFF;
+            if (negType == 0x02) { // TYPE_RDP_NEG_RSP
+                selected = Stream.u32(cc, negOff + 4);
+            } else if (negType == 0x03) { // TYPE_RDP_NEG_FAILURE
+                int code = Stream.u32(cc, negOff + 4);
                 throw new IOException("服务器拒绝请求的安全协议 (negotiation error " + code + ")");
             }
-            // tail < 5: 服务器不支持协商 (老系统): standard RDP security
+            // negType == 0: 老系统无协商数据, 走标准 RDP 安全
         }
         if (cfg.securityMode == SEC_MODE_NLA && selected != Gcc.PROTOCOL_HYBRID
                 && selected != Gcc.PROTOCOL_HYBRID_EX) {
@@ -334,11 +515,28 @@ public final class RdpClient {
         setState(STATE_AUTHENTICATING, "认证成功");
     }
 
+    /** CredSSP 报文是裸 DER SEQUENCE (无 TPKT 头): 30 [len] [content]. */
     private byte[] readTsRequest() throws IOException {
-        byte[] tpkt = transport.readFully(4);
-        if ((tpkt[0] & 0xFF) != 3) throw new IOException("CredSSP: bad TPKT");
-        int len = Stream.u16be(tpkt, 2) - 4;
-        return transport.readFully(len);
+        byte[] h = new byte[4];
+        transport.readFully(h, 0, 2);
+        if ((h[0] & 0xFF) != 0x30) throw new IOException("CredSSP: bad TSRequest tag 0x" + Integer.toHexString(h[0] & 0xFF));
+        int len = h[1] & 0xFF;
+        int headerLen = 2;
+        if (len == 0x81) {
+            transport.readFully(h, 2, 1);
+            len = h[2] & 0xFF;
+            headerLen = 3;
+        } else if (len == 0x82) {
+            transport.readFully(h, 2, 2);
+            len = ((h[2] & 0xFF) << 8) | (h[3] & 0xFF);
+            headerLen = 4;
+        } else if (len >= 0x80) {
+            throw new IOException("CredSSP: bad DER length 0x" + Integer.toHexString(len));
+        }
+        byte[] out = new byte[headerLen + len];
+        System.arraycopy(h, 0, out, 0, headerLen);
+        transport.readFully(out, headerLen, len);
+        return out;
     }
 
     // ---------- MCS ----------
@@ -383,7 +581,7 @@ public final class RdpClient {
                 + " IO通道=" + ioChannelId
                 + " 加密方法=0x" + Integer.toHexString(sg.encryptionMethod)
                 + " serverRandom=" + (sg.serverRandom != null ? "有" : "无")
-                + " 静态通道=" + java.util.Arrays.toString(sg.channelNames));
+                + " 静态通道=" + java.util.Arrays.toString(sg.channelIds));
 
         if (standardSecurity) {
             if (sg.serverRandom != null && sg.encryptionMethod != 0) {
@@ -405,12 +603,14 @@ public final class RdpClient {
         byte[] auc = readMcsPacket();
         userId = Mcs.parseAttachUserConfirm(auc);
 
-        cliprdrChannelId = Mcs.MCS_GLOBAL_CHANNEL_ID + 1;
+        cliprdrChannelId = (sg.channelIds != null && sg.channelIds.length > 0)
+                ? sg.channelIds[0] : Mcs.MCS_GLOBAL_CHANNEL_ID + 1;
         int[] channels = {userId, ioChannelId, cliprdrChannelId};
         for (int ch : channels) {
             transport.write(Mcs.buildChannelJoinRequest(userId, ch));
             byte[] cjcf = readMcsPacket();
-            Mcs.parseChannelJoinConfirm(cjcf);
+            int[] r = Mcs.parseChannelJoinConfirm(cjcf);
+            log("Join " + ch + " -> result=" + r[0] + " initiator=" + r[1] + " cid=" + r[2]);
         }
         log("MCS 完成: userId=" + userId + " 通道加入成功 (io=" + ioChannelId
                 + ", cliprdr=" + cliprdrChannelId + ")");
@@ -441,13 +641,63 @@ public final class RdpClient {
         return transport.readFully(len);
     }
 
-    /** Read one MCS Send Data Indication; returns {channelId, dataPos, dataLen}. */
+    private byte[] fastBuf;
+    private int fastLen;
+    private final byte[] oneByte = new byte[1];
+    private final byte[] tpktBuf = new byte[4];
+    private final int[] sdinHdr = new int[3];
+
+    /**
+     * Read one slow-path MCS Send Data Indication (TPKT) or fast-path packet.
+     * Returns {channelId, dataPos, dataLen}; channelId -1 means fast-path data
+     * is in fastBuf/fastLen.
+     */
     private int[] readSdin() throws IOException {
-        byte[] tpkt = transport.readFully(4);
-        if ((tpkt[0] & 0xFF) != 3) throw new IOException("bad TPKT");
-        int total = Stream.u16be(tpkt, 2);
+        transport.readFully(oneByte, 0, 1);
+        if ((oneByte[0] & 0xFF) != 3) {
+            // Fast-path output packet: actionFlags(1) + length(1-2) + data
+            int actionByte = oneByte[0] & 0xFF;
+            transport.readFully(oneByte, 0, 1);
+            int l1 = oneByte[0] & 0xFF;
+            int len;
+            int lenBytes;
+            if ((l1 & 0x80) != 0) {
+                transport.readFully(oneByte, 0, 1);
+                int l2 = oneByte[0] & 0xFF;
+                len = ((l1 & 0x7F) << 8) | l2;
+                lenBytes = 2;
+            } else {
+                len = l1;
+                lenBytes = 1;
+            }
+            // length 包含 action 字节与长度字节自身
+            int dataLen = len - 1 - lenBytes;
+            if (dataLen < 0) throw new IOException("bad fastpath length");
+            if (fastBuf == null || fastBuf.length < dataLen) {
+                fastBuf = new byte[Math.max(dataLen, 64 * 1024)];
+            }
+            transport.readFully(fastBuf, 0, dataLen);
+            fastLen = dataLen;
+            if (Boolean.getBoolean("rdp.dump")) {
+                StringBuilder hx = new StringBuilder();
+                for (int i = 0; i < Math.min(fastLen, 64); i++) hx.append(String.format("%02x", fastBuf[i] & 0xFF));
+                log("fastpath action=0x" + Integer.toHexString(actionByte) + " len=" + len + " dataLen=" + fastLen + " head: " + hx);
+            }
+            sdinHdr[0] = -1;
+            sdinHdr[1] = 0;
+            sdinHdr[2] = 0;
+            return sdinHdr;
+        }
+        tpktBuf[0] = oneByte[0];
+        transport.readFully(tpktBuf, 1, 3);
+        int total = Stream.u16be(tpktBuf, 2);
         int xlen = total - 4;
         byte[] body = transport.readFully(xlen);
+        if (Boolean.getBoolean("rdp.dump")) {
+            StringBuilder hx = new StringBuilder();
+            for (int i = 0; i < body.length; i++) hx.append(String.format("%02x", body[i] & 0xFF));
+            log("readSdin body " + body.length + "B: " + hx);
+        }
         int p = 3; // body 已剥离 TPKT: [X224 DT(3)] + MCS
         if ((body[p] & 0xFF) != Mcs.MCS_SDIN) {
             // ignore unexpected MCS PDU (e.g., disconnected) - treat as fatal only if channel closed
@@ -463,13 +713,17 @@ public final class RdpClient {
         int cid = Stream.u16be(body, p + 3);
         lastSdinBody = body;
         lastSdinLen = xlen;
-        return new int[]{cid, dp, len};
+        sdinHdr[0] = cid;
+        sdinHdr[1] = dp;
+        sdinHdr[2] = len;
+        return sdinHdr;
     }
 
     private byte[] lastSdinBody;
     private int lastSdinLen;
 
     private Stream sdinStream() {
+        if (lastSdinBody == null || lastSdinLen <= 0) return new Stream(new byte[0], 0);
         return new Stream(lastSdinBody, lastSdinLen);
     }
 
@@ -485,6 +739,10 @@ public final class RdpClient {
             int channelId = h[0];
             if (channelId == cliprdrChannelId) {
                 handleCliprdr(s);
+                continue;
+            }
+            if (channelId < 0) {
+                handleFastpath();
                 continue;
             }
             if (channelId != ioChannelId) continue;
@@ -531,9 +789,16 @@ public final class RdpClient {
                 s = d;
             }
         } else {
-            int flags = s.u16();
-            s.u16();
-            p.secFlags = flags;
+            // TLS/NLA (增强安全): 普通慢速 PDU 无 security header, 直接从 ShareControlHeader 开始。
+            // 例外: licensing PDU 前置 4 字节基本安全头 (flags = SEC_LICENSE_PKT 0x0080)。
+            int peek = (s.remaining() >= 2)
+                    ? ((s.data[s.pos] & 0xFF) | ((s.data[s.pos + 1] & 0xFF) << 8)) : 0;
+            if (peek == RdpSec.SEC_LICENSE_PKT) {
+                p.secFlags = s.u16();
+                s.u16(); // flagsHi
+                return p;
+            }
+            p.secFlags = 0;
         }
         if (p.secFlagsSet(RdpSec.SEC_LICENSE_PKT)) {
             return p;
@@ -550,16 +815,18 @@ public final class RdpClient {
         Stream s = p.s;
         switch (p.pduType) {
             case PDU_TYPE_DEMAND_ACTIVE: {
-                log("收到 Demand-Active (shareId=0x" + Integer.toHexString(caps.shareId)
-                        + "), 发送 Confirm-Active 与最终化序列");
                 caps.parseDemandActive(s);
+                caps.originatorId = p.pduSource;
+                log("收到 Demand-Active (shareId=0x" + Integer.toHexString(caps.shareId)
+                        + ", originator=0x" + Integer.toHexString(caps.originatorId)
+                        + ", 服务器色深=" + caps.serverColorDepth + ")");
                 caps.desktopWidth = cfg.width;
                 caps.desktopHeight = cfg.height;
                 caps.bpp = cfg.colorDepth;
                 sendConfirmActive();
                 sendSynchronize();
-                sendControl(1);
-                sendControl(2);
+                sendControl(4); // CTRLACTION_COOPERATE
+                sendControl(1); // CTRLACTION_REQUEST_CONTROL
                 sendFontList();
                 break;
             }
@@ -578,24 +845,49 @@ public final class RdpClient {
     }
 
     private void handleDataPdu(Stream s) throws IOException {
-        if (s.remaining() < 11) return;
+        if (s.remaining() < 12) return;
         s.u32(); // shareId
+        s.u8();  // pad1
         s.u8();  // streamId
         s.u16(); // uncompressedLength
         int pduType2 = s.u8();
-        s.u16(); // compressedLength
+        int compressedType = s.u8();
+        int compressedLength = s.u16();
+        if (dbgDataPduTypes.add(pduType2)) {
+            log("首次收到 Data PDU type2=0x" + Integer.toHexString(pduType2));
+        }
+        if ((compressedType & 0x20) != 0) {
+            // compressed with MPPC: not supported here
+            logW("收到压缩数据 PDU (type2=0x" + Integer.toHexString(pduType2) + ", len=" + compressedLength + "), 跳过");
+            return;
+        }
         switch (pduType2) {
+            case DATA_PDU_TYPE_SET_KEYBOARD_INDICATORS: {
+                // 服务器同步键盘指示灯 (大写锁定等). 能收到说明我们的键盘输入已被服务器接受!
+                if (s.remaining() >= 4) {
+                    int unitId = s.u16();
+                    int ledFlags = s.u16();
+                    dbgKeyboardIndicators = ledFlags;
+                    log("服务器下发键盘指示灯状态: led=0x" + Integer.toHexString(ledFlags) + " (unit=" + unitId + ")");
+                }
+                break;
+            }
             case DATA_PDU_TYPE_UPDATE:
                 handleUpdate(s);
                 break;
             case DATA_PDU_TYPE_FONT_MAP:
                 if (!sessionActive) {
                     sessionActive = true;
+                    dbgSessionActive = true;
                     log("收到 FontMap, 会话激活");
+                    sendFocusInEvents();
+                    startLatencyProbe();
                 }
                 break;
             case DATA_PDU_TYPE_POINTER:
                 handlePointer(s);
+                break;
+            case 0x26: // SAVE_SESSION_INFO
                 break;
             case DATA_PDU_TYPE_SET_ERROR_INFO: {
                 if (s.remaining() >= 4) {
@@ -607,8 +899,280 @@ public final class RdpClient {
             case DATA_PDU_TYPE_STATUS_INFO:
                 break;
             default:
+                log("忽略未处理的 Data PDU type2=0x" + Integer.toHexString(pduType2)
+                        + " (剩余 " + s.remaining() + " 字节)");
                 break;
         }
+    }
+
+    /**
+     * 会话激活后模拟 mstsc/FreeRDP 的"获得焦点"输入:
+     * Tab 抬起 + 同步键盘 toggle 状态 + Tab 抬起。
+     * 某些服务器在收到同步事件前会忽略键盘/鼠标输入。
+     */
+    private void sendFocusInEvents() {
+        try {
+            sendKey(InputEvents.KBD_RELEASE, 0x0F);
+            sendInputSynchronize(0);
+            sendKey(InputEvents.KBD_RELEASE, 0x0F);
+            log("已发送焦点同步输入序列 (Tab-up + Sync + Tab-up)");
+        } catch (Throwable t) {
+            logW("发送焦点同步输入失败: " + t);
+        }
+    }
+
+    // ---------- fast-path updates ----------
+    private boolean warnedFpComp;
+
+    private void handleFastpath() {
+        if (fastBuf == null || fastLen < 3) return;
+        Stream s = new Stream(fastBuf, fastLen);
+        try {
+            while (s.remaining() >= 3) {
+                int hdr = s.u8();
+                int updateCode = hdr & 0x0F;
+                int frag = (hdr >> 4) & 0x03;
+                int comp = (hdr >> 6) & 0x03;
+                if (dbgFastpathCodes.add(updateCode)) {
+                    log("首次收到 fastpath update code=0x" + Integer.toHexString(updateCode));
+                }
+                int compFlags = 0;
+                if (comp != 0) {
+                    if (s.remaining() < 1) return;
+                    compFlags = s.u8();
+                }
+                if (s.remaining() < 2) return;
+                int size = s.u16();
+                if (size > s.remaining()) {
+                    logW("fastpath 更新长度越界 (code=" + updateCode + " size=" + size + " remain=" + s.remaining() + ")");
+                    return;
+                }
+                int dataOff = s.pos;
+                s.skip(size);
+                if (frag != 0) {
+                    logW("fastpath 分片更新暂不支持 (code=" + updateCode + " frag=" + frag + ")，已跳过");
+                    continue;
+                }
+                if (comp != 0) {
+                    if (!warnedFpComp) {
+                        warnedFpComp = true;
+                        logW("fastpath 压缩更新暂不支持 (flags=0x" + Integer.toHexString(compFlags) + ")");
+                    }
+                    continue;
+                }
+                Stream u = new Stream(fastBuf, dataOff, size);
+                switch (updateCode) {
+                    case 0x0: // orders (无 pad2Octets)
+                        try {
+                            orders.parseOrders(u, false);
+                        } catch (Exception e) {
+                            logW("orders 解析异常: " + e);
+                        }
+                        notifyFrame();
+                        break;
+                    case 0x1: // bitmap: data = updateType(2) + bitmap update
+                    case 0x2: // palette
+                        handleUpdate(u);
+                        break;
+                    case 0x3: // synchronize
+                        break;
+                    case 0x5: { // hidden pointer (system pointer null)
+                        notePointerKind("fastpath-null");
+                        listener.onPointer(-1, -1, 0, 0, null, 0, 0, false);
+                        break;
+                    }
+                    case 0x6: { // default system pointer
+                        notePointerKind("fastpath-default");
+                        listener.onPointer(-1, -1, 0, 0, null, 0, 0, true);
+                        break;
+                    }
+                    case 0x8: { // pointer position: x(2), y(2)
+                        notePointerKind("fastpath-pos");
+                        if (u.remaining() >= 4) {
+                            int px = u.u16();
+                            int py = u.u16();
+                            onPointerPosition(px, py);
+                        }
+                        break;
+                    }
+                    case 0x9: { // fastpath color pointer (xorBpp=24), same layout as TS_COLORPOINTERATTRIBUTE
+                        notePointerKind("fastpath-color24");
+                        readColorPointer(u, 24);
+                        break;
+                    }
+                    case 0xA: { // cached pointer: cacheIndex(2)
+                        notePointerKind("fastpath-cached");
+                        if (u.remaining() >= 2) useCachedPointer(u.u16());
+                        break;
+                    }
+                    case 0xB: { // new pointer: xorBpp(2) + TS_COLORPOINTERATTRIBUTE
+                        notePointerKind("fastpath-new");
+                        if (u.remaining() >= 2) {
+                            int xorBpp = u.u16();
+                            readColorPointer(u, xorBpp);
+                        }
+                        break;
+                    }
+                    default:
+                        log("忽略 fastpath update code=0x" + Integer.toHexString(updateCode)
+                                + " (" + size + " 字节)");
+                        break;
+                }
+            }
+        } catch (Exception e) {
+            logW("fastpath 解析异常: " + e);
+        }
+    }
+
+    private final java.util.Set<String> noteSeen = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+
+    private void notePointerKind(String kind) {
+        dbgPointerKind = kind;
+        if (noteSeen.add(kind)) log("收到指针更新: " + kind);
+    }
+
+    /** 服务器报告的光标位置 (远程桌面坐标, 左上角原点, 已经过用户重定位的主光标坐标)。 */
+    private void onPointerPosition(int x, int y) {
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        dbgPointerPosX = x;
+        dbgPointerPosY = y;
+        dbgPointerUpdates++;
+        listener.onPointer(x, y, -1, -1, null, 0, 0, true);
+    }
+
+    private void useCachedPointer(int idx) {
+        if (idx < 0 || idx >= PTR_CACHE_SIZE) return;
+        int[] argb = ptrCacheArgb[idx];
+        if (argb == null) return;
+        dbgPointerUpdates++;
+        listener.onPointer(-1, -1, ptrCacheHotX[idx], ptrCacheHotY[idx], argb, ptrCacheW[idx], ptrCacheH[idx], true);
+    }
+
+    /**
+     * 解析 TS_COLORPOINTERATTRIBUTE (慢速 0x0006/0x0008 与快速 0x0009/0x000B 布局相同):
+     * cacheIndex(2) hotSpot(4) width(2) height(2) lengthAndMask(2) lengthXorMask(2)
+     * xorMaskData(lengthXorMask) andMaskData(lengthAndMask)
+     * 像素按 bottom-up 扫描行存储, 每行按 2 字节对齐.
+     */
+    private void readColorPointer(Stream s, int xorBpp) {
+        try {
+            if (s.remaining() < 16) return;
+            int cacheIndex = s.u16();
+            int hotX = s.u16();
+            int hotY = s.u16();
+            int width = s.u16();
+            int height = s.u16();
+            int lenAnd = s.u16();
+            int lenXor = s.u16();
+            if (width <= 0 || height <= 0 || width > 384 || height > 384) {
+                logW("指针尺寸异常 " + width + "x" + height + ", 忽略");
+                return;
+            }
+            if (lenXor < 0 || lenAnd < 0 || s.remaining() < lenXor + lenAnd) {
+                logW("指针数据长度不足 xor=" + lenXor + " and=" + lenAnd + " 剩余=" + s.remaining());
+                return;
+            }
+            byte[] xor = s.readBytes(lenXor);
+            byte[] and = s.readBytes(lenAnd);
+            if (hotX >= width) hotX = 0;
+            if (hotY >= height) hotY = 0;
+            int[] argb = decodeCursor(xor, xor.length, and, and.length, width, height, xorBpp);
+            if (argb == null) {
+                logW("指针解码失败 bpp=" + xorBpp + " " + width + "x" + height);
+                return;
+            }
+            if (cacheIndex >= 0 && cacheIndex < PTR_CACHE_SIZE) {
+                ptrCacheArgb[cacheIndex] = argb;
+                ptrCacheW[cacheIndex] = width;
+                ptrCacheH[cacheIndex] = height;
+                ptrCacheHotX[cacheIndex] = hotX;
+                ptrCacheHotY[cacheIndex] = hotY;
+            }
+            dbgPointerUpdates++;
+            dbgPointerKind = "image bpp=" + xorBpp + " " + width + "x" + height + " hot=" + hotX + "," + hotY;
+            log("收到光标图像 bpp=" + xorBpp + " " + width + "x" + height + " hot=" + hotX + "," + hotY
+                    + " cache=" + cacheIndex);
+            listener.onPointer(-1, -1, hotX, hotY, argb, width, height, true);
+        } catch (Throwable t) {
+            logW("解析指针异常: " + t);
+        }
+    }
+
+    /** 解码 RDP 光标 (XOR 颜色掩码 + 1bpp AND 掩码) 为 ARGB 像素数组, 行序 top-down. */
+    private static int[] decodeCursor(byte[] xor, int xorLen, byte[] and, int andLen, int width, int height, int bpp) {
+        if (bpp <= 0 || bpp > 32) return null;
+        int bytesPerPix = (bpp + 7) / 8;
+        if (bytesPerPix < 1) return null;
+        int xorStride = ((width * bpp + 7) / 8 + 1) & ~1;
+        int andStride = (((width + 7) / 8) + 1) & ~1;
+        if (xorStride * height > xorLen) {
+            // 某些服务器行对齐无 padding 或长度略小: 放宽为最小长度
+            xorStride = (width * bpp + 7) / 8;
+            if (xorStride * height > xorLen) return null;
+        }
+        if (andStride * height > andLen) {
+            andStride = (width + 7) / 8;
+            if (andStride * height > andLen) andStride = 0; // 没有 AND 掩码则全不透明
+        }
+        int[] argb = new int[width * height];
+        // 32bpp 光标: 透明信息可能在 XOR 的 alpha 字节里, 也可能在 AND 掩码里, 先探测
+        boolean xorHasAlpha = false;
+        if (bpp == 32) {
+            for (int i = 3; i < xor.length && i < width * height * 4; i += 4) {
+                if ((xor[i] & 0xFF) != 0) { xorHasAlpha = true; break; }
+            }
+        }
+        for (int y = 0; y < height; y++) {
+            int sy = height - 1 - y; // bottom-up
+            int ro = sy * xorStride;
+            int ao = sy * andStride;
+            for (int x = 0; x < width; x++) {
+                int r, g, b, a = 0xFF;
+                if (bpp == 32) {
+                    int o = ro + x * 4;
+                    if (o + 4 > xor.length) { argb[y * width + x] = 0; continue; }
+                    b = xor[o] & 0xFF;
+                    g = xor[o + 1] & 0xFF;
+                    r = xor[o + 2] & 0xFF;
+                    a = xorHasAlpha ? (xor[o + 3] & 0xFF) : 0xFF;
+                } else if (bpp == 24) {
+                    int o = ro + x * 3;
+                    if (o + 3 > xor.length) { argb[y * width + x] = 0; continue; }
+                    b = xor[o] & 0xFF;
+                    g = xor[o + 1] & 0xFF;
+                    r = xor[o + 2] & 0xFF;
+                } else if (bpp == 16) {
+                    int o = ro + x * 2;
+                    if (o + 2 > xor.length) { argb[y * width + x] = 0; continue; }
+                    int v = (xor[o] & 0xFF) | ((xor[o + 1] & 0xFF) << 8);
+                    r = ((v >> 11) & 0x1F) << 3;
+                    g = ((v >> 5) & 0x3F) << 2;
+                    b = (v & 0x1F) << 3;
+                } else if (bpp == 15) {
+                    int o = ro + x * 2;
+                    if (o + 2 > xor.length) { argb[y * width + x] = 0; continue; }
+                    int v = (xor[o] & 0xFF) | ((xor[o + 1] & 0xFF) << 8);
+                    r = ((v >> 10) & 0x1F) << 3;
+                    g = ((v >> 5) & 0x1F) << 3;
+                    b = (v & 0x1F) << 3;
+                } else {
+                    // 1bpp/8bpp 光标少见: 简单回退
+                    int o = ro + (x * bpp) / 8;
+                    if (o >= xor.length) { argb[y * width + x] = 0; continue; }
+                    int bit = ((xor[o] & 0xFF) >> (7 - ((x * bpp) & 7))) & 1;
+                    r = g = b = bit != 0 ? 0xFF : 0x00;
+                }
+                if (andStride > 0) {
+                    int ai = ao + (x >> 3);
+                    if (ai < and.length && (and[ai] & (0x80 >> (x & 7))) != 0) {
+                        a = 0; // AND 掩码 1 = 透明
+                    }
+                }
+                argb[y * width + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        return argb;
     }
 
     // ---------- updates ----------
@@ -648,16 +1212,33 @@ public final class RdpClient {
         }
     }
 
+    private byte[] rawScratch;
+    private long perfFrames, perfBytes, perfNs;
+    public volatile String dbgPerf = "";
+
     private void handleBitmapUpdate(Stream s) {
         bitmapUpdates++;
+        if (probeInFlight) {
+            // 刷新矩形请求发出后, 服务器回的第一帧就是往返延时 (回帧区域不一定是请求的那个小方块, 可能是合并后的大区域)
+            long el = (System.nanoTime() - probeSentNs) / 1000000;
+            if (el >= 0 && el < 2000) {
+                dbgLatencyMs = (int) el;
+                probeInFlight = false;
+                int n = ++probeReplies;
+                if (n <= 3 || (n % 50) == 0) log("延时探测: 往返 " + el + " ms (第" + n + "次)");
+            }
+        }
         if (bitmapUpdates == 1) {
             log("收到第一帧位图更新, 开始显示画面");
         } else if (bitmapUpdates % 100 == 0) {
             log("已接收 " + bitmapUpdates + " 帧位图更新");
         }
+        long t0 = System.nanoTime();
+        int bytesIn = 0;
         try {
             if (s.remaining() < 2) return;
             int numRects = s.u16();
+
             for (int i = 0; i < numRects; i++) {
                 if (s.remaining() < 18) break;
                 int destLeft = s.u16();
@@ -677,69 +1258,114 @@ public final class RdpClient {
                     s.skip(8);
                     bitmapLength = cbCompMainBodySize;
                 }
+                bytesIn += bitmapLength;
                 if (bitmapLength <= 0 || s.remaining() < bitmapLength) break;
-                byte[] data = s.readBytes(bitmapLength);
                 int w = destRight - destLeft + 1;
                 int h = destBottom - destTop + 1;
-                if (w <= 0 || h <= 0 || width < w || height < h) continue;
-                int ps = (bpp + 7) / 8;
-                if (ps <= 0 || ps > 4) continue;
-                byte[] raw;
-                if (compressed) {
-                    raw = new byte[width * height * ps];
-                    if (!BitmapDecompress.decompress(data, data.length, raw, width, height, bpp)) {
-                        continue;
-                    }
-                } else {
-                    raw = data;
+                if (w <= 0 || h <= 0 || width < w || height < h) {
+                    s.skip(bitmapLength);
+                    continue;
                 }
-                fb.blit(destLeft, destTop, w, h, raw, bpp, width);
+                int ps = (bpp + 7) / 8;
+                if (ps <= 0 || ps > 4) {
+                    s.skip(bitmapLength);
+                    continue;
+                }
+                if (!compressed) {
+                    // 不复制整块数据, 直接按切片 blit 到帧缓冲
+                    int dataOff = s.pos;
+                    s.skip(bitmapLength);
+                    fb.blitSlice(destLeft, destTop, w, h, s.data, dataOff, bpp, width);
+                } else {
+                    byte[] data = s.readBytes(bitmapLength);
+                    int need = width * height * ps;
+                    if (rawScratch == null || rawScratch.length < need) {
+                        rawScratch = new byte[Math.max(need, 128 * 1024)];
+                    }
+                    boolean ok;
+                    if (bpp >= 32) {
+                        ok = PlanarDecompress.decompress(data, data.length, rawScratch, width, height);
+                    } else {
+                        ok = BitmapDecompress.decompress(data, data.length, rawScratch, width, height, bpp);
+                    }
+                    if (!ok) continue;
+                    fb.blitSlice(destLeft, destTop, w, h, rawScratch, 0, bpp, width);
+                }
             }
         } catch (Exception ignored) {
+        }
+        long dt = System.nanoTime() - t0;
+        perfFrames++;
+        perfBytes += bytesIn;
+        perfNs += dt;
+        if (perfFrames >= 100) {
+            long avgMs = perfNs / 100 / 1000000;
+            long avgKb = perfBytes / 100 / 1024;
+            dbgPerf = "每100帧: 平均处理 " + avgMs + " ms, 平均 " + avgKb + " KB/帧";
+            log("性能: " + dbgPerf);
+            perfFrames = 0;
+            perfBytes = 0;
+            perfNs = 0;
         }
         notifyFrame();
     }
 
+    /**
+     * 慢速 Pointer Update PDU (TS_POINTER_PDU):
+     * messageType(2) + pad2Octets(2) + pointerAttributeData
+     * 0x0001 SYSTEM(4B) / 0x0003 POSITION(x2 y2) / 0x0006 COLOR / 0x0007 CACHED(2B) / 0x0008 NEW(xorBpp2 + COLOR)
+     */
     private void handlePointer(Stream s) {
         try {
+            if (s.remaining() < 4) return;
             int messageType = s.u16();
-            if (messageType == 0x0001) {
-                s.u16(); // cacheIndex
-                int xPos = s.u16();
-                int yPos = s.u16();
-                int width = s.u16();
-                int height = s.u16();
-                int lengthAndMask = s.u16();
-                int lengthXorMask = s.u16();
-                if (width <= 0 || height <= 0 || width > 96 || height > 96) return;
-                if (lengthXorMask <= 0 || lengthAndMask <= 0) return;
-                if (s.remaining() < lengthXorMask + lengthAndMask) return;
-                byte[] xor = s.readBytes(lengthXorMask);
-                byte[] and = s.readBytes(lengthAndMask);
-                int[] argb = new int[width * height];
-                int andStride = (width + 7) / 8;
-                for (int y = 0; y < height; y++) {
-                    for (int x = 0; x < width; x++) {
-                        int i = y * width * 3 + x * 3;
-                        int color;
-                        if (i + 3 <= xor.length) {
-                            color = 0xFF000000 | ((xor[i] & 0xFF) << 16) | ((xor[i + 1] & 0xFF) << 8)
-                                    | (xor[i + 2] & 0xFF);
+            s.u16(); // pad2Octets
+            switch (messageType) {
+                case 0x0001: { // system pointer
+                    notePointerKind("slowpath-system");
+                    if (s.remaining() >= 4) {
+                        int sysType = s.u32();
+                        if (sysType == 0) {
+                            listener.onPointer(-1, -1, 0, 0, null, 0, 0, false);
                         } else {
-                            color = 0xFF000000;
+                            listener.onPointer(-1, -1, 0, 0, null, 0, 0, true);
                         }
-                        int ai = y * andStride + (x >> 3);
-                        if (ai < and.length && (and[ai] & (0x80 >> (x & 7))) != 0) {
-                            color = 0x00000000;
-                        }
-                        argb[y * width + x] = color;
                     }
+                    break;
                 }
-                listener.onPointer(xPos, yPos, 0, 0, argb, width, height, true);
-            } else if (messageType == 0x0002) {
-                listener.onPointer(-1, -1, 0, 0, null, 0, 0, false);
+                case 0x0003: { // position
+                    notePointerKind("slowpath-pos");
+                    if (s.remaining() >= 4) {
+                        int px = s.u16();
+                        int py = s.u16();
+                        onPointerPosition(px, py);
+                    }
+                    break;
+                }
+                case 0x0006: { // color pointer (24bpp)
+                    notePointerKind("slowpath-color");
+                    readColorPointer(s, 24);
+                    break;
+                }
+                case 0x0007: { // cached pointer
+                    notePointerKind("slowpath-cached");
+                    if (s.remaining() >= 2) useCachedPointer(s.u16());
+                    break;
+                }
+                case 0x0008: { // new pointer: xorBpp(2) + color pointer
+                    notePointerKind("slowpath-new");
+                    if (s.remaining() >= 2) {
+                        int xorBpp = s.u16();
+                        readColorPointer(s, xorBpp);
+                    }
+                    break;
+                }
+                default:
+                    log("未知慢速指针类型 messageType=0x" + Integer.toHexString(messageType));
+                    break;
             }
-        } catch (Exception ignored) {
+        } catch (Throwable t) {
+            logW("慢速指针解析异常: " + t);
         }
     }
 
@@ -793,8 +1419,9 @@ public final class RdpClient {
     private void sendClientInfo() throws IOException {
         Stream s = new Stream(1024);
         s.w32(0); // CodePage
-        int flags = 0x00000001 | 0x00000004 | 0x00000040 | 0x00000080
-                | 0x00008000 | 0x00000400 | 0x00000100 | 0x00000200 | 0x00000020;
+        // INFO_MOUSE | INFO_DISABLECTRLALTDEL | INFO_UNICODE | INFO_MAXIMIZESHELL
+        // | INFO_LOGONNOTIFY | INFO_ENABLEWINDOWSKEY
+        int flags = 0x00000001 | 0x00000002 | 0x00000010 | 0x00000020 | 0x00000080 | 0x00000100;
         s.w32(flags);
         byte[] dom = Ntlm.utf16(cfg.domain == null ? "" : cfg.domain);
         byte[] usr = Ntlm.utf16(cfg.username == null ? "" : cfg.username);
@@ -810,13 +1437,19 @@ public final class RdpClient {
         s.w16(0);
         s.writeBytes(pwd);
         s.w16(0);
+        s.w16(0); // AlternateShell 空串的 null 结束符
+        s.w16(0); // WorkingDir 空串的 null 结束符
         // extended info
-        s.w16(0x0001); // ADDRESS_FAMILY_INET
-        s.w16(2);      // cbClientAddress (just the null terminator)
+        s.w16(0x0002); // ADDRESS_FAMILY_INET
+        byte[] addr = Ntlm.utf16("0.0.0.0");
+        s.w16(addr.length + 2); // cbClientAddress 含 null 结束符
+        s.writeBytes(addr);
         s.w16(0);
-        s.w16(8);      // cbClientDir ("C:\\" + nul)
-        s.writeUtf16Nul("C:\\");
-        writeTimeZone(s);
+        byte[] dir = Ntlm.utf16("C:\\WINNT\\System32\\mstscax.dll");
+        s.w16(dir.length + 2); // cbClientDir 含 null 结束符
+        s.writeBytes(dir);
+        s.w16(0);
+        s.zeros(172); // clientTimeZone = UTC
         s.w32(0); // clientSessionId
         int perf = 0;
         if (cfg.disableWallpaper) perf |= 0x01;
@@ -848,15 +1481,17 @@ public final class RdpClient {
 
     /** Share-control + share-data header helper. */
     private byte[] ioPdu(int pduType, int dataPduType, byte[] body) {
-        int total = 6 + 11 + body.length; // shareCtrl(6) + shareData(11) + body
+        int total = 6 + 12 + body.length; // shareCtrl(6) + shareData(12) + body
         Stream s = new Stream(total);
         s.w16(total);
         s.w16(pduType | 0x10);
         s.w16(userId);
-        s.w32(SHARE_ID);
-        s.w8(0);            // streamId
+        s.w32(caps.shareId != 0 ? caps.shareId : SHARE_ID);
+        s.w8(0);            // pad1
+        s.w8(1);            // streamId = STREAM_LOW
         s.w16(body.length); // uncompressedLength
         s.w8(dataPduType);
+        s.w8(0);            // compressedType
         s.w16(0);           // compressedLength
         s.writeBytes(body);
         return s.trim();
@@ -874,26 +1509,18 @@ public final class RdpClient {
     }
 
     private void sendSynchronize() throws IOException {
-        Stream s = new Stream(16);
-        int total = 6 + 4;
-        s.w16(total);
-        s.w16(0x13 | 0x10); // SYNCHRONIZE
-        s.w16(userId);
-        s.w16(1);        // messageType = SYNC
-        s.w16(userId);   // targetUser
-        sendOnIoChannel(s.trim(), RdpSec.SEC_ENCRYPT);
+        Stream body = new Stream(8);
+        body.w16(1);      // messageType = SYNCMSGTYPE_SYNC
+        body.w16(userId); // targetUser
+        sendOnIoChannel(ioPdu(PDU_TYPE_DATA, 0x1F, body.trim()), RdpSec.SEC_ENCRYPT);
     }
 
     private void sendControl(int action) throws IOException {
-        Stream s = new Stream(24);
-        int total = 6 + 12;
-        s.w16(total);
-        s.w16(0x14 | 0x10); // CONTROL
-        s.w16(userId);
-        s.w16(action);      // CTRLACTION_COOPERATE=1 / GRANT=2
-        s.w16(0);           // controlId
-        s.w32(SHARE_ID);
-        sendOnIoChannel(s.trim(), RdpSec.SEC_ENCRYPT);
+        Stream body = new Stream(12);
+        body.w16(action); // 4=COOPERATE, 1=REQUEST_CONTROL, 2=GRANTED_CONTROL, 3=DETACH
+        body.w16(0);      // grantId
+        body.w32(0);      // controlId
+        sendOnIoChannel(ioPdu(PDU_TYPE_DATA, 0x14, body.trim()), RdpSec.SEC_ENCRYPT);
     }
 
     private void sendFontList() throws IOException {
@@ -901,9 +1528,9 @@ public final class RdpClient {
         Stream body = new Stream(16);
         body.w16(0); // numberFonts
         body.w16(0); // totalNumFonts
-        body.w32(0x00000007); // FONTLIST_FIRST | FONTLIST_LAST
-        body.w32(0);          // entrySize
-        sendOnIoChannel(ioPdu(DATA_PDU_TYPE_FONT_LIST, DATA_PDU_TYPE_FONT_LIST, body.trim()),
+        body.w32(0x00000003); // FONTLIST_FIRST | FONTLIST_LAST
+        body.w32(0x32);       // entrySize
+        sendOnIoChannel(ioPdu(PDU_TYPE_DATA, DATA_PDU_TYPE_FONT_LIST, body.trim()),
                 RdpSec.SEC_ENCRYPT);
     }
 
@@ -916,6 +1543,9 @@ public final class RdpClient {
 
     public void sendKey(int flags, int scancode) {
         if (!sessionActive) return;
+        dbgInputKey++;
+        if (dbgInputKey <= 20) log("输入 sendKey flags=0x" + Integer.toHexString(flags) + " sc=0x" + Integer.toHexString(scancode));
+        dbgLastInput = "key flags=0x" + Integer.toHexString(flags) + " sc=0x" + Integer.toHexString(scancode);
         synchronized (inputEvents) {
             inputEvents.addKeyboardEvent(flags, scancode);
             flushInput();
@@ -932,6 +1562,9 @@ public final class RdpClient {
 
     public void sendMouse(int flags, int x, int y) {
         if (!sessionActive) return;
+        dbgInputMouse++;
+        if (dbgInputMouse <= 20) log("输入 sendMouse flags=0x" + Integer.toHexString(flags) + " x=" + x + " y=" + y);
+        dbgLastInput = "mouse flags=0x" + Integer.toHexString(flags) + " x=" + x + " y=" + y;
         synchronized (inputEvents) {
             inputEvents.addMouseEvent(flags, x, y);
             flushInput();
@@ -940,6 +1573,9 @@ public final class RdpClient {
 
     public void sendWheel(int flags, int delta, int x, int y) {
         if (!sessionActive) return;
+        dbgInputWheel++;
+        if (dbgInputWheel <= 20) log("输入 sendWheel flags=0x" + Integer.toHexString(flags) + " delta=" + delta + " x=" + x + " y=" + y);
+        dbgLastInput = "wheel flags=0x" + Integer.toHexString(flags) + " delta=" + delta + " x=" + x + " y=" + y;
         synchronized (inputEvents) {
             inputEvents.addWheelEvent(flags, delta, x, y);
             flushInput();
@@ -949,23 +1585,22 @@ public final class RdpClient {
     private void flushInput() {
         byte[] body = inputEvents.finish();
         if (body == null) return;
-        sendOnIoChannel(ioPdu(DATA_PDU_TYPE_INPUT, DATA_PDU_TYPE_INPUT, body), RdpSec.SEC_ENCRYPT);
+        byte[] pkt = ioPdu(PDU_TYPE_DATA, DATA_PDU_TYPE_INPUT, body);
+        if (dbgFirstInputPduHex.isEmpty()) {
+            StringBuilder hx = new StringBuilder();
+            for (int i = 0; i < pkt.length; i++) hx.append(String.format("%02x", pkt[i] & 0xFF));
+            dbgFirstInputPduHex = hx.toString();
+            log("首个输入 PDU (" + pkt.length + "B): " + dbgFirstInputPduHex);
+        }
+        sendOnIoChannel(pkt, RdpSec.SEC_ENCRYPT);
     }
 
     private void sendShutdown() {
         try {
-            Stream s = new Stream(32);
-            int total = 6 + 11 + 4;
-            s.w16(total);
-            s.w16(0x24 | 0x10); // SHUTDOWN_REQUEST
-            s.w16(userId);
-            s.w32(SHARE_ID);
-            s.w8(0);
-            s.w16(4);
-            s.w8(0x24);
-            s.w16(0);
-            s.w32(0); // reason
-            sendMcsData(s.trim());
+            if (!sessionActive) return;
+            Stream body = new Stream(8);
+            body.w32(0); // reason
+            sendOnIoChannel(ioPdu(PDU_TYPE_DATA, 0x24, body.trim()), RdpSec.SEC_ENCRYPT);
         } catch (Exception ignored) {
         }
     }
@@ -990,20 +1625,43 @@ public final class RdpClient {
                 }
                 sendMcsData(s.trim());
             } else {
-                // TLS/NLA: 无 security header
-                sendMcsData(data);
+                // TLS/NLA (增强安全): 普通慢速 PDU 无 security header;
+                // 仅 Client Info PDU 特例携带 4 字节基本头 (SEC_INFO_PKT)。
+                byte[] out;
+                if ((secFlags & RdpSec.SEC_INFO_PKT) != 0) {
+                    Stream s = new Stream(data.length + 8);
+                    s.w16(secFlags & ~RdpSec.SEC_ENCRYPT);
+                    s.w16(0);
+                    s.writeBytes(data);
+                    out = s.trim();
+                } else {
+                    out = data;
+                }
+                if (Boolean.getBoolean("rdp.dump")) {
+                    StringBuilder hx = new StringBuilder();
+                    for (int i = 0; i < out.length; i++) hx.append(String.format("%02x", out[i] & 0xFF));
+                    log("发送 io PDU " + out.length + "B: " + hx);
+                }
+                sendMcsData(out);
+                if (Boolean.getBoolean("rdp.dump")) log("io PDU 已发送");
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            long n = dbgIoErrors.incrementAndGet();
+            if (n <= 10 || (n % 100) == 0) logE("sendOnIoChannel 异常 #" + n, e);
         }
     }
 
+    public final java.util.concurrent.atomic.AtomicLong dbgIoErrors = new java.util.concurrent.atomic.AtomicLong();
+    public volatile String dbgFirstInputPduHex = "";
+
     private void sendMcsData(byte[] payload) throws IOException {
-        transport.write(Mcs.buildSendDataRequest(userId, ioChannelId, payload, 0, payload.length));
+        // 走发送线程队列: 触摸/按键在 UI 线程调用, 直接写 socket 会抛 NetworkOnMainThreadException
+        outQueue.offer(Mcs.buildSendDataRequest(userId, ioChannelId, payload, 0, payload.length));
     }
 
     public void sendChannelData(int channelId, byte[] data) {
         try {
-            transport.write(Mcs.buildSendDataRequest(userId, channelId, data, 0, data.length));
+            outQueue.offer(Mcs.buildSendDataRequest(userId, channelId, data, 0, data.length));
         } catch (Exception ignored) {
         }
     }
@@ -1100,7 +1758,9 @@ public final class RdpClient {
                 s.pos = h[1];
                 s.length = Math.min(h[1] + h[2], lastSdinLen);
                 int channelId = h[0];
-                if (channelId == cliprdrChannelId) {
+                if (channelId < 0) {
+                    handleFastpath();
+                } else if (channelId == cliprdrChannelId) {
                     handleCliprdr(s);
                 } else if (channelId == ioChannelId) {
                     Pdu p = parseIoPdu(s);

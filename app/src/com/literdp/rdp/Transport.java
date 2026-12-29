@@ -30,10 +30,13 @@ public final class Transport {
 
     public void connect(String host, int port, int timeoutMs) throws IOException {
         socket = new Socket();
+        // 大接收缓冲: 远程桌面帧数据突发到达, 减少内核/上下文切换
+        try { socket.setReceiveBufferSize(512 * 1024); } catch (Exception ignored) {}
+        try { socket.setSendBufferSize(64 * 1024); } catch (Exception ignored) {}
         socket.connect(new InetSocketAddress(host, port), timeoutMs);
         socket.setTcpNoDelay(true);
         socket.setSoTimeout(0); // blocking reads, watchdog handled via close()
-        in = socket.getInputStream();
+        in = new java.io.BufferedInputStream(socket.getInputStream(), 64 * 1024);
         out = socket.getOutputStream();
     }
 
@@ -73,7 +76,7 @@ public final class Transport {
         } catch (Exception ignored) {}
         ssl.startHandshake();
         socket = ssl;
-        in = ssl.getInputStream();
+        in = new java.io.BufferedInputStream(ssl.getInputStream(), 64 * 1024);
         out = ssl.getOutputStream();
         tls = true;
     }
@@ -92,7 +95,7 @@ public final class Transport {
         };
     }
 
-    public void write(byte[] b, int off, int len) throws IOException {
+    public synchronized void write(byte[] b, int off, int len) throws IOException {
         out.write(b, off, len);
         out.flush();
     }

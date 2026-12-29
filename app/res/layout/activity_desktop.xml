@@ -11,20 +11,40 @@
         android:focusable="true"
         android:focusableInTouchMode="true" />
 
+    <!-- 工具条面板: 默认隐藏, 点悬浮按钮才展开 -->
     <HorizontalScrollView
         android:id="@+id/toolbarScroll"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
         android:scrollbars="none"
-        android:background="#CC1B1E24">
+        android:visibility="gone"
+        android:background="#E61B1E24">
 
         <LinearLayout
             android:id="@+id/toolbar"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingTop="6dp"
             android:paddingBottom="6dp" />
     </HorizontalScrollView>
+
+    <!-- 悬浮菜单按钮: 可拖动到任意位置, 点一下展开/收起工具条 -->
+    <Button
+        android:id="@+id/toolbarHandle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|right"
+        android:layout_marginRight="10dp"
+        android:layout_marginBottom="10dp"
+        android:minWidth="52dp"
+        android:minHeight="44dp"
+        android:paddingLeft="10dp"
+        android:paddingRight="10dp"
+        android:text="菜单"
+        android:textSize="12sp"
+        android:textColor="#FFFFFFFF"
+        android:background="#B0305080" />
 </FrameLayout>

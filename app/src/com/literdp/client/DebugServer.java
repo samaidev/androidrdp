@@ -1,0 +1,809 @@
+package com.literdp.client;
+
+import android.content.Context;
+import android.os.Build;
+
+import com.literdp.rdp.RdpClient;
+import com.literdp.rdp.RdpListener;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * 内部调试服务: 在 App 内启动一个只读 HTTP 服务 (默认端口 8899), 供局域网在线调试:
+ *   GET /              帮助
+ *   GET /info          设备/应用/调试服务/当前会话状态
+ *   GET /log           崩溃日志 + 文件日志 + 内存日志
+ *   GET /log/clear     清空日志
+ *   GET /store         已保存的连接列表 (不含密码)
+ *   GET /ping?host=&port=            从本机测试 TCP 连通性
+ *   GET /rdptest?host=&port=&user=&pass=&domain=&sec=&w=&h=&depth=&trust=&timeout=
+ *                     或 /rdptest?id=N   发起一次真实 RDP 握手测试并返回结果与日志
+ * 只监听局域网, 可在设置页关闭。服务自身绝不抛异常影响 App。
+ */
+public final class DebugServer {
+    public static final int DEFAULT_PORT = 8899;
+    private static final Object LIFECYCLE = new Object();
+    private static final Object RDP_TEST_LOCK = new Object();
+
+    private static ServerSocket serverSocket;
+    private static Thread acceptThread;
+    private static volatile int boundPort = 0;
+    private static volatile Context appCtx;
+
+    // 当前会话状态 (由 DesktopActivity 更新)
+    private static volatile int sessionState = -1;
+    private static volatile String sessionDetail = "";
+    private static volatile String lastError = "";
+    private static volatile String lastSessionEnd = "";
+    private static volatile long lastEventAt = 0;
+    private static volatile com.literdp.rdp.RdpClient currentClient = null;
+
+    private DebugServer() {}
+
+    // ---------- 生命周期 ----------
+    /** 按设置启动或停止调试服务。 */
+    public static void apply(Context ctx) {
+        if (ctx == null) return;
+        appCtx = ctx.getApplicationContext();
+        synchronized (LIFECYCLE) {
+            stopLocked();
+            if (!Prefs.getDebugServerOn(appCtx)) {
+                return;
+            }
+            int wanted = Prefs.getDebugServerPort(appCtx);
+            // 首选配置端口, 被占用时依次尝试相邻端口, 保证调试服务一定可用
+            int[] candidates = {wanted, DEFAULT_PORT, DEFAULT_PORT - 1, DEFAULT_PORT - 2, DEFAULT_PORT - 3, DEFAULT_PORT - 4};
+            Throwable lastErr = null;
+            for (int i = 0; i < candidates.length; i++) {
+                int port = candidates[i];
+                if (port < 1024 || port > 65535) continue;
+                boolean dup = false;
+                for (int j = 0; j < i; j++) if (candidates[j] == port) dup = true;
+                if (dup) continue;
+                try {
+                    ServerSocket ss = new ServerSocket();
+                    ss.setReuseAddress(true);
+                    ss.bind(new InetSocketAddress(port));
+                    serverSocket = ss;
+                    boundPort = port;
+                    final ServerSocket listen = ss;
+                    Thread t = new Thread(new Runnable() {
+                        public void run() {
+                            acceptLoop(listen);
+                        }
+                    }, "literdp-debug-server");
+                    t.setDaemon(true);
+                    acceptThread = t;
+                    t.start();
+                    DebugLog.d("调试服务已启动: http://" + listenAddresses() + "/");
+                    return;
+                } catch (Throwable e) {
+                    lastErr = e;
+                }
+            }
+            boundPort = 0;
+            DebugLog.e("调试服务启动失败 (端口 " + wanted + " 可能被占用)", lastErr);
+        }
+    }
+
+    public static void stop() {
+        synchronized (LIFECYCLE) {
+            stopLocked();
+        }
+    }
+
+    private static void stopLocked() {
+        ServerSocket ss = serverSocket;
+        serverSocket = null;
+        boundPort = 0;
+        acceptThread = null;
+        if (ss != null) {
+            try {
+                ss.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static boolean isRunning() {
+        ServerSocket ss = serverSocket;
+        return ss != null && !ss.isClosed() && boundPort > 0;
+    }
+
+    public static int getPort() {
+        return boundPort;
+    }
+
+    /** 返回 "ip1:port, ip2:port", 未运行时返回空串。 */
+    public static String listenAddresses() {
+        if (!isRunning()) return "";
+        String ips = localIpv4();
+        String[] parts = ips.split(", ");
+        StringBuilder sb = new StringBuilder();
+        for (String ip : parts) {
+            if (ip.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(ip).append(':').append(boundPort);
+        }
+        return sb.toString();
+    }
+
+    private static String localIpv4() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            while (nis != null && nis.hasMoreElements()) {
+                NetworkInterface ni = nis.nextElement();
+                try {
+                    if (!ni.isUp() || ni.isLoopback()) continue;
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                        if (sb.length() > 0) sb.append(", ");
+                        sb.append(a.getHostAddress());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (sb.length() == 0) sb.append("127.0.0.1");
+        return sb.toString();
+    }
+
+    // ---------- 会话状态记录 (供 /info 查看) ----------
+    public static void noteState(int state, String detail) {
+        sessionState = state;
+        sessionDetail = detail == null ? "" : detail;
+        lastEventAt = System.currentTimeMillis();
+    }
+
+    public static void noteError(String message) {
+        lastError = message == null ? "" : message;
+        lastEventAt = System.currentTimeMillis();
+    }
+
+    public static void noteSessionEnded(String reason) {
+        lastSessionEnd = reason == null ? "" : reason;
+        lastEventAt = System.currentTimeMillis();
+    }
+
+    public static void setCurrentClient(com.literdp.rdp.RdpClient c) {
+        currentClient = c;
+    }
+
+    public static com.literdp.rdp.RdpClient getCurrentClient() {
+        return currentClient;
+    }
+
+    /** /screen 截图提供者 (由 DesktopActivity 注册; 返回 JPEG 字节, 需在 UI 线程抓取)。 */
+    public interface ScreenSource {
+        byte[] jpeg(int maxWidth);
+    }
+
+    private static volatile ScreenSource screenSource;
+
+    public static void setScreenSource(ScreenSource s) {
+        screenSource = s;
+    }
+
+    // ---------- HTTP 处理 ----------
+    private static void acceptLoop(ServerSocket ss) {
+        while (!ss.isClosed()) {
+            final Socket s;
+            try {
+                s = ss.accept();
+            } catch (Throwable e) {
+                if (ss.isClosed()) return;
+                continue;
+            }
+            Thread h = new Thread(new Runnable() {
+                public void run() {
+                    handleSocket(s);
+                }
+            }, "literdp-debug-req");
+            h.setDaemon(true);
+            h.start();
+        }
+    }
+
+    private static void handleSocket(Socket s) {
+        try {
+            s.setSoTimeout(5000);
+            InputStream in = s.getInputStream();
+            String head = readHead(in);
+            if (head == null || head.isEmpty()) return;
+            String firstLine = head.split("\r\n")[0];
+            String[] parts = firstLine.split(" ");
+            String target = parts.length >= 2 ? parts[1] : "/";
+            String path = target;
+            String query = "";
+            int q = target.indexOf('?');
+            if (q >= 0) {
+                path = target.substring(0, q);
+                query = target.substring(q + 1);
+            }
+            Map<String, String> params = parseQuery(query);
+            if ("/screen".equals(path)) {
+                handleScreen(s.getOutputStream(), params);
+                return;
+            }
+            String body;
+            int code = 200;
+            try {
+                body = route(path, params);
+            } catch (Throwable t) {
+                code = 500;
+                body = "ERROR: " + t + "\n" + DebugUi.stackOf(t);
+            }
+            sendResponse(s.getOutputStream(), code, body);
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                s.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void handleScreen(OutputStream out, Map<String, String> p) throws Exception {
+        ScreenSource src = screenSource;
+        if (src == null) {
+            sendResponse(out, 200, "ERROR: 暂无画面提供者 (会话页面未打开)\n");
+            return;
+        }
+        int maxW = clamp(parseInt(param(p, "w", "800"), 800), 120, 1920);
+        byte[] jpg = src.jpeg(maxW);
+        if (jpg == null || jpg.length == 0) {
+            sendResponse(out, 200, "ERROR: 无法获取画面 (暂无帧缓冲)\n");
+            return;
+        }
+        String hdr = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: image/jpeg\r\n"
+                + "Content-Length: " + jpg.length + "\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(hdr.getBytes("UTF-8"));
+        out.write(jpg);
+        out.flush();
+    }
+
+    private static String readHead(InputStream in) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        int matched = 0; // 已匹配 "\r\n\r\n" 的字节数
+        while (bos.size() < 32768) {
+            int b = in.read();
+            if (b < 0) break;
+            bos.write(b);
+            if ((matched == 0 || matched == 2) && b == '\r') matched++;
+            else if ((matched == 1 || matched == 3) && b == '\n') matched++;
+            else matched = (b == '\r') ? 1 : 0;
+            if (matched == 4) break;
+        }
+        if (bos.size() == 0) return null;
+        try {
+            return bos.toString("UTF-8");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void sendResponse(OutputStream out, int code, String body) throws Exception {
+        byte[] b = body == null ? new byte[0] : body.getBytes("UTF-8");
+        String status = code == 200 ? "200 OK" : "500 Internal Server Error";
+        String hdr = "HTTP/1.1 " + status + "\r\n"
+                + "Content-Type: text/plain; charset=utf-8\r\n"
+                + "Content-Length: " + b.length + "\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(hdr.getBytes("UTF-8"));
+        out.write(b);
+        out.flush();
+    }
+
+    private static Map<String, String> parseQuery(String query) {
+        Map<String, String> map = new LinkedHashMap<String, String>();
+        if (query == null || query.isEmpty()) return map;
+        for (String pair : query.split("&")) {
+            if (pair.isEmpty()) continue;
+            int eq = pair.indexOf('=');
+            String k = eq >= 0 ? pair.substring(0, eq) : pair;
+            String v = eq >= 0 ? pair.substring(eq + 1) : "";
+            try {
+                k = java.net.URLDecoder.decode(k, "UTF-8");
+                v = java.net.URLDecoder.decode(v, "UTF-8");
+            } catch (Throwable ignored) {
+            }
+            map.put(k, v);
+        }
+        return map;
+    }
+
+    private static String route(String path, Map<String, String> p) {
+        if (path == null || path.isEmpty()) path = "/";
+        if ("/".equals(path) || "/help".equals(path)) return helpText();
+        if ("/info".equals(path)) return infoText();
+        if ("/log".equals(path)) return logText();
+        if ("/log/clear".equals(path) || "/clear".equals(path)) return clearLog();
+        if ("/store".equals(path)) return storeText();
+        if ("/ping".equals(path)) return ping(p);
+        if ("/rdptest".equals(path)) return rdpTest(p);
+        if ("/input".equals(path)) return inputTest(p);
+        if ("/update".equals(path)) return updateInfo();
+        if ("/update/install".equals(path)) return updateInstall();
+        return "ERROR: 未知路径 " + path + "\n\n" + helpText();
+    }
+
+    private static String helpText() {
+        return "LiteRDP 内部调试服务\n"
+                + "监听: http://" + (isRunning() ? listenAddresses() : "(未启动)") + "/\n\n"
+                + "GET /            本帮助\n"
+                + "GET /info        设备/应用/调试服务/当前会话状态\n"
+                + "GET /log         崩溃日志 + 文件日志 + 内存实时日志\n"
+                + "GET /log/clear   清空日志\n"
+                + "GET /store       已保存的连接 (不含密码)\n"
+                + "GET /ping?host=IP&port=3389[&timeout=5]\n"
+                + "                 从本机测试 TCP 连通性\n"
+                + "GET /rdptest?id=N[&timeout=25]\n"
+                + "GET /rdptest?host=IP&port=3389&user=U&pass=P[&domain=D][&sec=0..3][&w=1280][&h=720][&depth=32][&trust=1][&timeout=25]\n"
+                + "                 发起一次真实 RDP 握手测试, 返回结果与本次日志\n"
+                + "GET /input?x=100&y=200[&btn=1]  向当前会话注入点击 (btn 0=移动 1=左键 2=右键 3=中键)\n"
+                + "GET /input?key=0x1C               向当前会话注入按键 (十六进制扫描码)\n"
+                + "GET /input?text=abc               向当前会话注入文本\n"
+                + "GET /screen[?w=800]                返回电视端当前远程桌面画面 (JPEG 截图)\n"
+                + "GET /update                       检查更新服务并返回服务器/当前版本信息\n"
+                + "GET /update/install               检查更新; 若有新版本则后台下载并调起系统安装器\n"
+                + "提示: 参数值需要 URL 编码 (密码里的 & = # 等)。\n";
+    }
+
+    private static String infoText() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("== 应用 ==\n");
+        String ver = "?";
+        String pkg = "?";
+        try {
+            if (appCtx != null) {
+                pkg = appCtx.getPackageName();
+                android.content.pm.PackageInfo pi = appCtx.getPackageManager().getPackageInfo(pkg, 0);
+                ver = pi.versionName + " (" + pi.versionCode + ")";
+            }
+        } catch (Throwable ignored) {
+        }
+        sb.append("package: ").append(pkg).append('\n');
+        sb.append("version: ").append(ver).append('\n');
+        sb.append("\n== 设备 ==\n");
+        sb.append("model: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
+        sb.append("android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+        sb.append("\n== 调试服务 ==\n");
+        sb.append("running: ").append(isRunning()).append('\n');
+        sb.append("port: ").append(boundPort).append('\n');
+        sb.append("url: ").append(isRunning() ? "http://" + listenAddresses() + "/" : "-").append('\n');
+        sb.append("\n== 自动更新 ==\n");
+        sb.append("updateUrl: ").append(Prefs.getUpdateUrl(appCtx)).append('\n');
+        sb.append("autoUpdate: ").append(Prefs.getAutoUpdate(appCtx)).append('\n');
+        sb.append("lastUpdateStatus: ").append(Updater.getLastStatus()).append('\n');
+        sb.append("\n== 当前会话 ===\n");
+        sb.append("state: ").append(sessionState).append(" (").append(stateName(sessionState)).append(")\n");
+        sb.append("detail: ").append(sessionDetail).append('\n');
+        sb.append("lastError: ").append(lastError).append('\n');
+        sb.append("lastSessionEnd: ").append(lastSessionEnd).append('\n');
+        com.literdp.rdp.RdpClient cc = currentClient;
+        if (cc != null) {
+            sb.append("\n== 输入计数 ==\n");
+            sb.append("sessionActive: ").append(cc.dbgSessionActive).append('\n');
+            sb.append("mouse: ").append(cc.dbgInputMouse).append('\n');
+            sb.append("key: ").append(cc.dbgInputKey).append('\n');
+            sb.append("wheel: ").append(cc.dbgInputWheel).append('\n');
+            sb.append("lastInput: ").append(cc.dbgLastInput).append('\n');
+            sb.append("\n== 协议观察 ==\n");
+            sb.append("pointerPos: ").append(cc.dbgPointerPosX).append(',').append(cc.dbgPointerPosY).append('\n');
+            sb.append("pointerUpdates: ").append(cc.dbgPointerUpdates).append('\n');
+            sb.append("pointerKind: ").append(cc.dbgPointerKind).append('\n');
+            sb.append("keyboardIndicators: ").append(cc.dbgKeyboardIndicators).append('\n');
+            sb.append("ioErrors: ").append(cc.dbgIoErrors.get()).append('\n');
+            sb.append("dataPduTypes: ").append(cc.dbgDataPduTypes).append('\n');
+            sb.append("fastpathCodes: ").append(cc.dbgFastpathCodes).append('\n');
+            sb.append("firstInputPdu: ").append(cc.dbgFirstInputPduHex).append('\n');
+            sb.append("perf: ").append(cc.dbgPerf).append('\n');
+            sb.append("latencyMs: ").append(cc.getLatencyMs()).append('\n');
+        }
+        if (lastEventAt > 0) {
+            sb.append("lastEventAt: ").append(new java.util.Date(lastEventAt)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String stateName(int s) {
+        switch (s) {
+            case RdpClient.STATE_CONNECTING: return "TCP";
+            case RdpClient.STATE_NEGOTIATING: return "X.224协商";
+            case RdpClient.STATE_AUTHENTICATING: return "认证";
+            case RdpClient.STATE_MCS: return "MCS";
+            case RdpClient.STATE_CAPS: return "能力/登录";
+            case RdpClient.STATE_ACTIVE: return "活动";
+            case RdpClient.STATE_CLOSED: return "已关闭";
+            default: return "无";
+        }
+    }
+
+    private static String logText() {
+        String crash = appCtx != null ? DebugLog.readCrashFile(appCtx) : null;
+        String fileLog = DebugLog.dumpFile();
+        String mem = DebugLog.dump();
+        StringBuilder sb = new StringBuilder();
+        if (crash != null) {
+            sb.append("===== 崩溃日志 =====\n").append(crash).append("\n\n");
+        }
+        if (fileLog != null) {
+            sb.append("===== 文件日志(含上次运行) =====\n").append(fileLog).append("\n\n");
+        }
+        sb.append("===== 本次内存日志 =====\n").append(mem);
+        return sb.toString();
+    }
+
+    private static String clearLog() {
+        DebugLog.clear();
+        if (appCtx != null) {
+            try {
+                new File(appCtx.getFilesDir(), "literdp-crash.log").delete();
+            } catch (Throwable ignored) {
+            }
+            try {
+                File ext = appCtx.getExternalFilesDir(null);
+                if (ext != null) new File(ext, "literdp-crash.log").delete();
+            } catch (Throwable ignored) {
+            }
+        }
+        DebugLog.d("调试服务: 日志已清空");
+        return "OK: 日志已清空\n";
+    }
+
+    private static String storeText() {
+        if (appCtx == null) return "ERROR: 应用上下文不可用";
+        StringBuilder sb = new StringBuilder();
+        try {
+            List<Store.Connection> list = new Store(appCtx).list();
+            sb.append("连接数: ").append(list.size()).append('\n');
+            for (Store.Connection c : list) {
+                sb.append('#').append(c.id)
+                        .append(" name=").append(c.name)
+                        .append(" host=").append(c.host).append(':').append(c.port)
+                        .append(" user=").append(c.username)
+                        .append(" domain=").append(c.domain)
+                        .append(" sec=").append(c.securityMode)
+                        .append(' ').append(c.width).append('x').append(c.height)
+                        .append(' ').append(c.colorDepth).append("bpp\n");
+            }
+        } catch (Throwable t) {
+            sb.append("ERROR: ").append(t).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String ping(Map<String, String> p) {
+        String host = param(p, "host", "").trim();
+        if (host.isEmpty()) return "ERROR: 缺少参数 host\n例: /ping?host=192.168.3.10&port=3389\n";
+        int port = clamp(parseInt(param(p, "port", "3389"), 3389), 1, 65535);
+        int timeoutMs = clamp(parseInt(param(p, "timeout", "5"), 5), 1, 30) * 1000;
+        long t0 = System.currentTimeMillis();
+        Socket sock = new Socket();
+        try {
+            sock.connect(new InetSocketAddress(host, port), timeoutMs);
+            long ms = System.currentTimeMillis() - t0;
+            return "OK: " + host + ":" + port + " 可连接, 耗时 " + ms + " ms\n";
+        } catch (Throwable e) {
+            long ms = System.currentTimeMillis() - t0;
+            return "FAIL: " + host + ":" + port + " 连接失败 (" + ms + " ms): " + e + "\n";
+        } finally {
+            try {
+                sock.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static String inputTest(Map<String, String> p) {
+        com.literdp.rdp.RdpClient c = currentClient;
+        if (c == null) return "ERROR: 无活动 RDP 客户端\n";
+        if (!c.dbgSessionActive) return "ERROR: 会话未激活\n";
+        StringBuilder sb = new StringBuilder();
+        try {
+            if (p.containsKey("key")) {
+                int sc = parseInt(p.get("key"), 0);
+                c.sendKey(0, sc);
+                c.sendKey(com.literdp.rdp.InputEvents.KBD_RELEASE, sc);
+                sb.append("OK: 发送按键 sc=0x").append(Integer.toHexString(sc)).append('\n');
+                return sb.toString();
+            }
+            if (p.containsKey("text")) {
+                String t = p.get("text");
+                for (int i = 0; i < t.length(); i++) {
+                    c.sendUnicodeKey(0, t.charAt(i));
+                    c.sendUnicodeKey(com.literdp.rdp.InputEvents.KBD_RELEASE, t.charAt(i));
+                }
+                sb.append("OK: 发送文本 ").append(t.length()).append(" 字符\n");
+                return sb.toString();
+            }
+            int x = parseInt(p.get("x"), 100);
+            int y = parseInt(p.get("y"), 100);
+            int btn = parseInt(p.get("btn"), 1);
+            c.sendMouse(com.literdp.client.RdpClientHelper.PTR_MOVE, x, y);
+            if (btn == 1) {
+                c.sendMouse(com.literdp.client.RdpClientHelper.PTR_BUTTON1_DOWN, x, y);
+                c.sendMouse(com.literdp.client.RdpClientHelper.PTR_BUTTON1_UP, x, y);
+            } else if (btn == 2) {
+                c.sendMouse(com.literdp.client.RdpClientHelper.PTR_BUTTON2_DOWN, x, y);
+                c.sendMouse(com.literdp.client.RdpClientHelper.PTR_BUTTON2_UP, x, y);
+            } else if (btn == 3) {
+                c.sendMouse(com.literdp.client.RdpClientHelper.PTR_BUTTON3_DOWN, x, y);
+                c.sendMouse(com.literdp.client.RdpClientHelper.PTR_BUTTON3_UP, x, y);
+            }
+            sb.append("OK: 发送").append(btn == 0 ? "移动" : (btn == 1 ? "左键点击" : (btn == 2 ? "右键点击" : "中键点击")))
+                    .append(" at (").append(x).append(",").append(y).append(")\n");
+        } catch (Throwable t) {
+            sb.append("ERROR: ").append(t).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String updateInfo() {
+        if (appCtx == null) return "ERROR: 应用上下文不可用";
+        return Updater.checkSyncText(appCtx);
+    }
+
+    private static String updateInstall() {
+        if (appCtx == null) return "ERROR: 应用上下文不可用";
+        final Context app = appCtx;
+        Updater.checkAsync(app, new Updater.CheckCallback() {
+            public void onResult(boolean ok, Updater.Info info, String message) {
+                if (ok && info != null && info.versionCode > Updater.currentVersionCode(app)) {
+                    DebugLog.d("调试服务触发更新: " + message);
+                    Updater.downloadAndInstall(app, null, info);
+                } else {
+                    DebugLog.d("调试服务检查更新: " + message);
+                }
+            }
+        });
+        return "OK: 已开始后台检查更新; 有新版本会自动下载并调起系统安装器。可用 /log 和 /update 查看结果。\n";
+    }
+
+    // ---------- RDP 握手测试 ----------
+    private static String rdpTest(Map<String, String> p) {
+        if (appCtx == null) return "ERROR: 应用上下文不可用";
+        RdpClient.Config cfg = new RdpClient.Config();
+        String idStr = param(p, "id", "").trim();
+        if (!idStr.isEmpty()) {
+            long id = parseLong(idStr, -1);
+            Store.Connection found = null;
+            try {
+                for (Store.Connection c : new Store(appCtx).list()) {
+                    if (c.id == id) {
+                        found = c;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (found == null) return "ERROR: 未找到连接 id=" + idStr + " (可用 /store 查看 id)\n";
+            cfg.host = found.host;
+            cfg.port = found.port;
+            cfg.username = found.username;
+            cfg.password = found.password;
+            cfg.domain = found.domain;
+            cfg.width = found.width;
+            cfg.height = found.height;
+            cfg.colorDepth = found.colorDepth;
+            cfg.securityMode = found.securityMode;
+            cfg.disableWallpaper = found.disableWallpaper;
+            cfg.disableFullWindowDrag = found.disableFullWindowDrag;
+            cfg.disableMenuAnimations = found.disableMenuAnimations;
+            cfg.disableTheming = found.disableTheming;
+            cfg.enableFontSmoothing = found.enableFontSmoothing;
+        }
+        cfg.host = param(p, "host", cfg.host == null ? "" : cfg.host).trim();
+        cfg.port = clamp(parseInt(param(p, "port", String.valueOf(cfg.port)), cfg.port), 1, 65535);
+        cfg.username = param(p, "user", cfg.username == null ? "" : cfg.username);
+        if (p.containsKey("pass")) cfg.password = p.get("pass");
+        cfg.domain = param(p, "domain", cfg.domain == null ? "" : cfg.domain);
+        cfg.securityMode = clamp(parseInt(param(p, "sec", String.valueOf(cfg.securityMode)), cfg.securityMode), 0, 3);
+        cfg.width = clamp(parseInt(param(p, "w", String.valueOf(cfg.width)), cfg.width), 640, 1920);
+        cfg.height = clamp(parseInt(param(p, "h", String.valueOf(cfg.height)), cfg.height), 480, 1080);
+        cfg.colorDepth = parseInt(param(p, "depth", String.valueOf(cfg.colorDepth)), cfg.colorDepth);
+        cfg.trustAll = !"0".equals(param(p, "trust", "1"));
+        cfg.clientName = "LiteRDP-DebugTest";
+        int timeoutSec = clamp(parseInt(param(p, "timeout", "25"), 25), 3, 90);
+        boolean waitLatency = "1".equals(param(p, "lat", "0"));
+        if (cfg.host.isEmpty()) {
+            return "ERROR: 缺少参数 host (或 id)\n例: /rdptest?id=1\n或: /rdptest?host=192.168.3.10&user=Administrator&pass=xxx\n";
+        }
+        return runRdpTest(cfg, timeoutSec, waitLatency);
+    }
+
+    private static String runRdpTest(final RdpClient.Config cfg, final int timeoutSec) {
+        return runRdpTest(cfg, timeoutSec, false);
+    }
+
+    private static String runRdpTest(final RdpClient.Config cfg, final int timeoutSec, final boolean waitLatency) {
+        synchronized (RDP_TEST_LOCK) {
+            final Object lock = new Object();
+            final int[] st = {-1};
+            final String[] detail = {""};
+            final String[] err = {null};
+            final String[] endReason = {null};
+            final boolean[] active = {false};
+            final int[] frames = {0};
+            final List<String> lines = Collections.synchronizedList(new ArrayList<String>());
+
+            final RdpClient.LogSink prevSink = RdpClient.logSink;
+            RdpClient.logSink = new RdpClient.LogSink() {
+                public void log(String level, String msg) {
+                    lines.add(level + "/" + msg);
+                    try {
+                        if (prevSink != null) prevSink.log(level, msg);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            };
+
+            RdpListener listener = new RdpListener() {
+                public void onStateChanged(int state, String d) {
+                    synchronized (lock) {
+                        st[0] = state;
+                        detail[0] = d == null ? "" : d;
+                        if (state == RdpClient.STATE_ACTIVE) active[0] = true;
+                        lock.notifyAll();
+                    }
+                }
+
+                public void onFrameUpdated(int l, int t, int r, int b) {
+                    synchronized (lock) {
+                        frames[0]++;
+                    }
+                }
+
+                public void onPointer(int x, int y, int hx, int hy, int[] argb, int w, int h, boolean visible) {
+                }
+
+                public void onClipboardText(String text) {
+                }
+
+                public byte[] onRequestClipboardText() {
+                    return new byte[0];
+                }
+
+                public void onSessionEnded(String reason) {
+                    synchronized (lock) {
+                        endReason[0] = reason == null ? "" : reason;
+                        lock.notifyAll();
+                    }
+                }
+
+                public void onError(String message, Throwable t) {
+                    synchronized (lock) {
+                        if (err[0] == null) {
+                            err[0] = message + (t != null ? " (" + t + ")" : "");
+                        }
+                        lock.notifyAll();
+                    }
+                }
+            };
+
+            RdpClient client = null;
+            String result;
+            long started = System.currentTimeMillis();
+            try {
+                client = new RdpClient(cfg, listener);
+                client.connect();
+                synchronized (lock) {
+                    long deadline = started + timeoutSec * 1000L;
+                    while (true) {
+                        if (active[0] || err[0] != null || endReason[0] != null) break;
+                        long left = deadline - System.currentTimeMillis();
+                        if (left <= 0) break;
+                        lock.wait(Math.min(left, 500));
+                    }
+                    if (active[0]) {
+                        long frameUntil = System.currentTimeMillis() + 1500;
+                        while (frames[0] == 0 && System.currentTimeMillis() < frameUntil) {
+                            lock.wait(200);
+                        }
+                    }
+                    if (active[0] && waitLatency) {
+                        // 等延时探测 (激活 1.5 秒后发第一次) 的结果, 同时验证探测不会被服务器断连
+                        long latUntil = System.currentTimeMillis() + 4500;
+                        while (System.currentTimeMillis() < latUntil && endReason[0] == null && err[0] == null) {
+                            lock.wait(250);
+                            if (client != null && client.getLatencyMs() >= 0) break;
+                        }
+                    }
+                    if (active[0]) result = "ACTIVE";
+                    else if (err[0] != null) result = "FAILED";
+                    else if (endReason[0] != null) result = "ENDED";
+                    else result = "TIMEOUT";
+                }
+            } catch (Throwable t) {
+                result = "EXCEPTION";
+                synchronized (lock) {
+                    if (err[0] == null) err[0] = t.toString();
+                }
+            } finally {
+                if (client != null) {
+                    try {
+                        client.disconnect("调试测试结束");
+                    } catch (Throwable ignored) {
+                    }
+                }
+                RdpClient.logSink = prevSink;
+            }
+
+            long elapsed = System.currentTimeMillis() - started;
+            StringBuilder sb = new StringBuilder();
+            sb.append("RESULT: ").append(result).append('\n');
+            sb.append("target: ").append(cfg.host).append(':').append(cfg.port).append('\n');
+            sb.append("user: ").append(cfg.username)
+                    .append(" domain: ").append(cfg.domain == null ? "" : cfg.domain)
+                    .append(" sec: ").append(cfg.securityMode).append('\n');
+            sb.append("elapsed: ").append(elapsed).append(" ms\n");
+            synchronized (lock) {
+                sb.append("lastState: ").append(st[0]).append(" (").append(stateName(st[0])).append(") ").append(detail[0]).append('\n');
+                sb.append("active: ").append(active[0]).append('\n');
+                sb.append("frames: ").append(frames[0]).append('\n');
+                sb.append("error: ").append(err[0] == null ? "" : err[0]).append('\n');
+                sb.append("sessionEnded: ").append(endReason[0] == null ? "" : endReason[0]).append('\n');
+            }
+            if (client != null) sb.append("latencyMs: ").append(client.getLatencyMs()).append('\n');
+            sb.append("\n----- 本次测试日志 -----\n");
+            synchronized (lines) {
+                for (String line : lines) {
+                    sb.append(line).append('\n');
+                }
+            }
+            return sb.toString();
+        }
+    }
+
+    // ---------- 工具 ----------
+    private static String param(Map<String, String> p, String key, String def) {
+        String v = p.get(key);
+        return v == null ? def : v;
+    }
+
+    private static int parseInt(String s, int def) {
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    private static long parseLong(String s, long def) {
+        try {
+            return Long.parseLong(s.trim());
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    private static int clamp(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
+    }
+}

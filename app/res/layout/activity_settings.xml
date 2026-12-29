@@ -37,12 +37,81 @@
             android:text="@string/field_keep_on"
             android:checked="true" />
 
+        <CheckBox android:id="@+id/cbDebugServer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="@string/field_debug_server" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/field_debug_port" />
+            <EditText android:id="@+id/etDebugPort"
+                android:layout_width="120dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:padding="8dp"
+                android:background="@drawable/edit_bg"
+                android:inputType="number"
+                android:maxLength="5"
+                android:singleLine="true" />
+        </LinearLayout>
+
+        <TextView android:id="@+id/tvDebugAddr"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textSize="12sp"
+            android:text="@string/debug_addr_off" />
+
         <Button
             android:id="@+id/btnDebugLog"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text="@string/view_debug_log" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="20dp"
+            android:background="#FFD8DCE2" />
+
+        <TextView style="@style/FieldLabel" android:text="@string/field_update_url" />
+        <EditText android:id="@+id/etUpdateUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:padding="8dp"
+            android:background="@drawable/edit_bg"
+            android:inputType="textUri"
+            android:singleLine="true" />
+
+        <CheckBox android:id="@+id/cbAutoUpdate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="@string/field_auto_update"
+            android:checked="true" />
+
+        <TextView android:id="@+id/tvUpdateStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textSize="12sp"
+            android:text="@string/update_status_idle" />
+
+        <Button
+            android:id="@+id/btnCheckUpdate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="@string/check_update_now" />
 
         <Button
             android:id="@+id/btnSettingsBack"

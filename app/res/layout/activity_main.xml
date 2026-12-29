@@ -53,6 +53,16 @@
         android:textColor="#FF8A8F98"
         android:visibility="gone" />
 
+    <TextView
+        android:id="@+id/tvDebugStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingLeft="16dp"
+        android:paddingRight="16dp"
+        android:textSize="12sp"
+        android:textColor="#FF6B7078"
+        android:text="@string/debug_status_off" />
+
     <Button
         android:id="@+id/btnAdd"
         android:layout_width="match_parent"

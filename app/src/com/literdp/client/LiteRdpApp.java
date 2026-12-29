@@ -23,6 +23,8 @@ public class LiteRdpApp extends Application {
                     }
                 }
             };
+            // 内部调试服务 (局域网 HTTP, 默认 8899, 可在设置页关闭)
+            DebugServer.apply(this);
         } catch (Throwable t) {
             try {
                 android.util.Log.e("LiteRDP", "Application init failed", t);

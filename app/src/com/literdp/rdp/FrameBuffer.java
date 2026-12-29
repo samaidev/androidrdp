@@ -105,27 +105,113 @@ public final class FrameBuffer {
 
     /** Blit raw packed bitmap data at (left,top). data width may exceed rect width. */
     public void blit(int left, int top, int width, int height, byte[] data, int bpp, int dataWidth) {
+        blitSlice(left, top, width, height, data, 0, bpp, dataWidth);
+    }
+
+    private static int[] LUT16;
+    private static int[] LUT15;
+
+    private static synchronized void initLuts() {
+        if (LUT16 != null) return;
+        int[] l16 = new int[65536];
+        for (int v = 0; v < 65536; v++) {
+            int r = ((v >> 11) & 0x1F) * 255 / 31;
+            int g = ((v >> 5) & 0x3F) * 255 / 63;
+            int b = (v & 0x1F) * 255 / 31;
+            l16[v] = 0xFF000000 | (r << 16) | (g << 8) | b;
+        }
+        int[] l15 = new int[32768];
+        for (int v = 0; v < 32768; v++) {
+            int r = ((v >> 10) & 0x1F) * 255 / 31;
+            int g = ((v >> 5) & 0x1F) * 255 / 31;
+            int b = (v & 0x1F) * 255 / 31;
+            l15[v] = 0xFF000000 | (r << 16) | (g << 8) | b;
+        }
+        LUT15 = l15;
+        LUT16 = l16;
+    }
+
+    /** Blit raw packed bitmap data that starts at dataOff inside data[]. */
+    public void blitSlice(int left, int top, int width, int height, byte[] data, int dataOff, int bpp, int dataWidth) {
+        if (data == null || width <= 0 || height <= 0) return;
+        int x0 = Math.max(left, 0), rowEnd = Math.min(left + width, this.width);
+        int y0 = Math.max(top, 0), bot = Math.min(top + height, this.height);
+        if (x0 >= rowEnd || y0 >= bot) return;
         int ps = (bpp + 7) / 8;
         int stride = dataWidth * ps;
-        int x0 = Math.max(left, 0);
-        int rowEnd = Math.min(left + width, this.width);
-        int top2 = Math.max(top, 0);
-        int bot = Math.min(top + height, this.height);
-        for (int y = top2; y < bot; y++) {
-            int rowStart = y * this.width;
-            int sy = y - top;
-            for (int x = x0; x < rowEnd; x++) {
-                int i = sy * stride + (x - left) * ps;
-                if (i + ps > data.length) break;
-                int color;
-                if (bpp == 8 && palette != null) {
-                    int idx = data[i] & 0xFF;
-                    color = (idx < palette.length) ? palette[idx]
-                            : 0xFF000000 | (idx << 16) | (idx << 8) | idx;
-                } else {
-                    color = convert(data, i, bpp);
+        int[] px = this.pixels;
+        int fbW = this.width;
+        int dataLen = data.length;
+        if (bpp == 32) {
+            for (int y = y0; y < bot; y++) {
+                int rowStart = y * fbW;
+                int i = dataOff + (y - top) * stride + (x0 - left) * 4;
+                if (i + (rowEnd - x0) * 4 > dataLen) break;
+                int x = x0;
+                int p = rowStart + x0;
+                for (; x < rowEnd; x++, i += 4, p++) {
+                    px[p] = 0xFF000000
+                            | (data[i] & 0xFF)
+                            | ((data[i + 1] & 0xFF) << 8)
+                            | ((data[i + 2] & 0xFF) << 16);
                 }
-                pixels[rowStart + x] = color;
+            }
+        } else if (bpp == 24) {
+            for (int y = y0; y < bot; y++) {
+                int rowStart = y * fbW;
+                int i = dataOff + (y - top) * stride + (x0 - left) * 3;
+                if (i + (rowEnd - x0) * 3 > dataLen) break;
+                int p = rowStart + x0;
+                for (int x = x0; x < rowEnd; x++, i += 3, p++) {
+                    px[p] = 0xFF000000
+                            | (data[i] & 0xFF)
+                            | ((data[i + 1] & 0xFF) << 8)
+                            | ((data[i + 2] & 0xFF) << 16);
+                }
+            }
+        } else if (bpp == 16) {
+            initLuts();
+            int[] lut = LUT16;
+            for (int y = y0; y < bot; y++) {
+                int rowStart = y * fbW;
+                int i = dataOff + (y - top) * stride + (x0 - left) * 2;
+                if (i + (rowEnd - x0) * 2 > dataLen) break;
+                int p = rowStart + x0;
+                for (int x = x0; x < rowEnd; x++, i += 2, p++) {
+                    px[p] = lut[(data[i] & 0xFF) | ((data[i + 1] & 0xFF) << 8)];
+                }
+            }
+        } else if (bpp == 15) {
+            initLuts();
+            int[] lut = LUT15;
+            for (int y = y0; y < bot; y++) {
+                int rowStart = y * fbW;
+                int i = dataOff + (y - top) * stride + (x0 - left) * 2;
+                if (i + (rowEnd - x0) * 2 > dataLen) break;
+                int p = rowStart + x0;
+                for (int x = x0; x < rowEnd; x++, i += 2, p++) {
+                    px[p] = lut[((data[i] & 0xFF) | ((data[i + 1] & 0xFF) << 8)) & 0x7FFF];
+                }
+            }
+        } else {
+            // 8bpp / 其它: 走调色板或通用转换
+            int[] pal = this.palette;
+            for (int y = y0; y < bot; y++) {
+                int rowStart = y * fbW;
+                int sy = y - top;
+                for (int x = x0; x < rowEnd; x++) {
+                    int i = dataOff + sy * stride + (x - left) * ps;
+                    if (i + ps > dataLen) break;
+                    int color;
+                    if (bpp == 8 && pal != null) {
+                        int idx = data[i] & 0xFF;
+                        color = (idx < pal.length) ? pal[idx]
+                                : 0xFF000000 | (idx << 16) | (idx << 8) | idx;
+                    } else {
+                        color = convert(data, i, bpp);
+                    }
+                    px[rowStart + x] = color;
+                }
             }
         }
         mark(left, top, left + width, top + height);

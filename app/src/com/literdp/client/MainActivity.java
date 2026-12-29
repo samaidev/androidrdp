@@ -80,8 +80,30 @@ public class MainActivity extends Activity {
         super.onResume();
         try {
             reload();
+            ensureDebugServer();
+            Updater.autoCheck(this);
         } catch (Throwable t) {
             DebugUi.showFatal(this, "加载连接列表失败", t);
+        }
+    }
+
+    /** 确保调试服务在运行, 并在列表页底部显示其地址。 */
+    private void ensureDebugServer() {
+        try {
+            if (Prefs.getDebugServerOn(this) && !DebugServer.isRunning()) {
+                DebugServer.apply(this);
+            }
+            TextView tv = (TextView) findViewById(R.id.tvDebugStatus);
+            if (tv == null) return;
+            if (!Prefs.getDebugServerOn(this)) {
+                tv.setText(R.string.debug_status_off);
+            } else if (DebugServer.isRunning()) {
+                tv.setText(getString(R.string.debug_status_on, DebugServer.listenAddresses()));
+            } else {
+                tv.setText(R.string.debug_status_failed);
+            }
+        } catch (Throwable t) {
+            DebugLog.e("调试服务状态刷新失败", t);
         }
     }
 
@@ -92,6 +114,18 @@ public class MainActivity extends Activity {
 
     private void connectTo(Store.Connection con) {
         DebugLog.d("点击连接: " + con.name + " -> " + con.host + ":" + con.port + " (id=" + con.id + ")");
+        // 这台电脑已在后台保持连接 → 直接返回会话, 不重新连接
+        DesktopActivity bg = SessionHolder.get();
+        if (bg != null && bg.connId == con.id) {
+            DebugLog.d("返回到后台保持中的会话 id=" + con.id);
+            bg.bringToFrontFromBackground();
+            return;
+        }
+        // 切换到别的电脑: 先关闭后台那个连接
+        if (bg != null) {
+            DebugLog.d("关闭后台会话 id=" + bg.connId + ", 切换到 id=" + con.id);
+            bg.closeFromList();
+        }
         if (con.host == null || con.host.trim().isEmpty()) {
             ToastHelper.show(this, R.string.err_no_host);
             return;
@@ -177,11 +211,31 @@ public class MainActivity extends Activity {
             if (v == null) {
                 v = getLayoutInflater().inflate(R.layout.row_connection, parent, false);
             }
-            Store.Connection con = connections.get(position);
+            final Store.Connection con = connections.get(position);
             TextView name = (TextView) v.findViewById(R.id.rowName);
             TextView host = (TextView) v.findViewById(R.id.rowHost);
-            name.setText(con.name);
-            host.setText(con.host + ":" + con.port + "  " + con.username);
+            final boolean active = SessionHolder.isActive(con.id);
+            name.setText(active ? con.name + "  ● 连接中" : con.name);
+            name.setTextColor(active ? 0xFF1A8A3A : 0xFF1A1C1E);
+            host.setText((active ? "已最小化，连接保持中 —— 点击返回\n" : "")
+                    + con.host + ":" + con.port + "  " + con.username);
+            // 遥控器: 行内有可聚焦按钮时列表项点击不再触发, 这里给整行和“连接”按钮都绑定点击
+            View.OnClickListener click = new View.OnClickListener() {
+                public void onClick(View x) {
+                    connectTo(con);
+                }
+            };
+            android.widget.Button bc = (android.widget.Button) v.findViewById(R.id.btnRowConnect);
+            bc.setText(active ? "返回" : getString(R.string.connect));
+            bc.setOnClickListener(click);
+            v.findViewById(R.id.btnRowEdit).setOnClickListener(new View.OnClickListener() {
+                public void onClick(View x) {
+                    Intent it = new Intent(MainActivity.this, ConnectionEditor.class);
+                    it.putExtra("id", con.id);
+                    startActivityForResult(it, 100);
+                }
+            });
+            v.setOnClickListener(click);
             return v;
         }
     }

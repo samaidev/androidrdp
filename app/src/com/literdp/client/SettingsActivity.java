@@ -21,6 +21,12 @@ public class SettingsActivity extends Activity {
         Spinner spTouch = (Spinner) findViewById(R.id.spTouch);
         final CheckBox cbTrust = (CheckBox) findViewById(R.id.cbTrust);
         final CheckBox cbKeepOn = (CheckBox) findViewById(R.id.cbKeepOn);
+        final CheckBox cbDebug = (CheckBox) findViewById(R.id.cbDebugServer);
+        final android.widget.EditText etDebugPort = (android.widget.EditText) findViewById(R.id.etDebugPort);
+        final android.widget.TextView tvDebugAddr = (android.widget.TextView) findViewById(R.id.tvDebugAddr);
+        final android.widget.EditText etUpdateUrl = (android.widget.EditText) findViewById(R.id.etUpdateUrl);
+        final CheckBox cbAutoUpdate = (CheckBox) findViewById(R.id.cbAutoUpdate);
+        final android.widget.TextView tvUpdateStatus = (android.widget.TextView) findViewById(R.id.tvUpdateStatus);
 
         ArrayAdapter<CharSequence> sa = ArrayAdapter.createFromResource(this,
                 R.array.scale_modes, android.R.layout.simple_spinner_item);
@@ -35,6 +41,34 @@ public class SettingsActivity extends Activity {
         spTouch.setSelection(Prefs.getTouchMode(this));
         cbTrust.setChecked(Prefs.getTrustAll(this));
         cbKeepOn.setChecked(Prefs.getKeepScreenOn(this));
+        cbDebug.setChecked(Prefs.getDebugServerOn(this));
+        etDebugPort.setText(String.valueOf(Prefs.getDebugServerPort(this)));
+        refreshDebugAddr(tvDebugAddr);
+        etUpdateUrl.setText(Prefs.getUpdateUrl(this));
+        cbAutoUpdate.setChecked(Prefs.getAutoUpdate(this));
+        refreshUpdateStatus(tvUpdateStatus);
+
+        cbAutoUpdate.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                Prefs.setAutoUpdate(SettingsActivity.this, checked);
+            }
+        });
+        etUpdateUrl.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (!hasFocus) Prefs.setUpdateUrl(SettingsActivity.this, etUpdateUrl.getText().toString());
+            }
+        });
+        findViewById(R.id.btnCheckUpdate).setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                Prefs.setUpdateUrl(SettingsActivity.this, etUpdateUrl.getText().toString());
+                tvUpdateStatus.setText("正在检查更新…");
+                Updater.manualCheck(SettingsActivity.this, new Runnable() {
+                    public void run() {
+                        refreshUpdateStatus(tvUpdateStatus);
+                    }
+                });
+            }
+        });
 
         spScale.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
@@ -63,8 +97,21 @@ public class SettingsActivity extends Activity {
             }
         });
 
+        cbDebug.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                Prefs.setDebugServerOn(SettingsActivity.this, checked);
+                applyDebugSettings(etDebugPort, tvDebugAddr);
+            }
+        });
+        etDebugPort.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (!hasFocus) applyDebugSettings(etDebugPort, tvDebugAddr);
+            }
+        });
+
         findViewById(R.id.btnSettingsBack).setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
+                applyDebugSettings(etDebugPort, tvDebugAddr);
                 finish();
             }
         });
@@ -73,6 +120,52 @@ public class SettingsActivity extends Activity {
                 showDebugLog();
             }
         });
+    }
+
+    /** 保存调试端口并按开关重启调试服务。 */
+    private void applyDebugSettings(android.widget.EditText etPort, android.widget.TextView tvAddr) {
+        int port = DebugServer.DEFAULT_PORT;
+        try {
+            int v = Integer.parseInt(etPort.getText().toString().trim());
+            if (v >= 1024 && v <= 65535) port = v;
+        } catch (Throwable ignored) {
+        }
+        Prefs.setDebugServerPort(this, port);
+        etPort.setText(String.valueOf(port));
+        DebugServer.apply(this);
+        refreshDebugAddr(tvAddr);
+    }
+
+    private void refreshUpdateStatus(android.widget.TextView tv) {
+        if (tv == null) return;
+        try {
+            tv.setText(getString(R.string.update_status_idle,
+                    Updater.currentVersionName(this), Updater.currentVersionCode(this)) + " · " + Updater.getLastStatus());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void refreshDebugAddr(android.widget.TextView tvAddr) {
+        if (!Prefs.getDebugServerOn(this)) {
+            tvAddr.setText(R.string.debug_addr_off);
+        } else if (DebugServer.isRunning()) {
+            tvAddr.setText(getString(R.string.debug_addr_on, DebugServer.listenAddresses()));
+        } else {
+            tvAddr.setText(R.string.debug_addr_failed);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        try {
+            android.widget.EditText etPort = (android.widget.EditText) findViewById(R.id.etDebugPort);
+            android.widget.TextView tvAddr = (android.widget.TextView) findViewById(R.id.tvDebugAddr);
+            if (etPort != null && tvAddr != null) applyDebugSettings(etPort, tvAddr);
+            android.widget.EditText etUpdateUrl = (android.widget.EditText) findViewById(R.id.etUpdateUrl);
+            if (etUpdateUrl != null) Prefs.setUpdateUrl(this, etUpdateUrl.getText().toString());
+        } catch (Throwable ignored) {
+        }
     }
 
     private void showDebugLog() {

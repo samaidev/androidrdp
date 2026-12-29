@@ -29,8 +29,29 @@ public final class DesktopView extends View {
     public static final int TOUCH_POINTER = 1;
 
     private RdpClient client;
-    private Bitmap bitmap;
+    /** 画面按 256x256 分块缓存: 只有脏块才重新 setPixels, HW 纹理也只重传被改动的块。 */
+    private static final int TILE = 256;
+    private Bitmap[] tiles;
+    private int cols, rows;
     private int fbWidth, fbHeight;
+    private boolean showRemoteCursor = true;
+    // 渲染统计 (每 100 次绘制输出一次)
+    private long statDrawCount, statDrawNs, statIntervalNs, statIntervalCount, statLastDrawStartNs;
+    // 鼠标移动发送节流 (悬停移动太密集时合并, 只在停滞时补发最后一次位置)
+    private long lastMoveSendNs;
+    private int pendingMoveX = -1, pendingMoveY = -1;
+    private boolean moveFlushScheduled;
+    private final Runnable moveFlush = new Runnable() {
+        public void run() {
+            moveFlushScheduled = false;
+            if (pendingMoveX >= 0 && client != null) {
+                int x = pendingMoveX, y = pendingMoveY;
+                pendingMoveX = -1;
+                lastMoveSendNs = System.nanoTime();
+                client.sendMouse(RdpClientHelper.PTR_MOVE, x, y);
+            }
+        }
+    };
 
     private int scaleMode = SCALE_FIT;
     private int touchMode = TOUCH_DIRECT;
@@ -43,8 +64,12 @@ public final class DesktopView extends View {
     private int[] cursorPixels;
     private Bitmap cursorBitmap;
     private int cursorW, cursorH;
-    private final PointF cursorPos = new PointF(100, 100); // remote coords (pointer mode)
+    private final PointF cursorPos = new PointF(100, 100); // remote coords (pointer position = hotspot point)
     private boolean cursorVisible;
+    private int cursorHotX, cursorHotY;
+    private boolean cursorDefault = true; // true: 没有收到自定义光标图像, 用内置箭头绘制
+    private android.graphics.Path defaultCursorPath;
+    private int lastPointerDrawX = -1, lastPointerDrawY = -1;
 
     private GestureDetector gestures;
     private ScaleGestureDetector scaleGestures;
@@ -57,6 +82,7 @@ public final class DesktopView extends View {
 
     // direct-mode long-press-drag = left drag
     private boolean leftDown;
+    private boolean rightButtonDown;
 
     public DesktopView(Context context) {
         super(context);
@@ -76,6 +102,7 @@ public final class DesktopView extends View {
         scaleGestures = new ScaleGestureDetector(getContext(), new ScaleListener());
         setFocusable(true);
         setFocusableInTouchMode(true);
+        requestFocus();
     }
 
     public void setClient(RdpClient c) {
@@ -88,40 +115,117 @@ public final class DesktopView extends View {
             w = 1280;
             h = 720;
         }
-        fbWidth = w;
-        fbHeight = h;
-        if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
-            bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        if (tiles == null || fbWidth != w || fbHeight != h) {
+            fbWidth = w;
+            fbHeight = h;
+            cols = (w + TILE - 1) / TILE;
+            rows = (h + TILE - 1) / TILE;
+            tiles = new Bitmap[cols * rows];
+            for (int cy = 0; cy < rows; cy++) {
+                for (int cx = 0; cx < cols; cx++) {
+                    int tw = Math.min(TILE, w - cx * TILE);
+                    int th = Math.min(TILE, h - cy * TILE);
+                    tiles[cy * cols + cx] = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+                }
+            }
             invalidate();
         }
         computeMatrix();
     }
 
+    public boolean hasFrame() {
+        return tiles != null;
+    }
+
+    /** 是否绘制远程 Windows 光标 (false 时只显示电视系统自带指针, 避免两个指针重叠)。 */
+    public void setShowRemoteCursor(boolean v) {
+        if (showRemoteCursor != v) {
+            showRemoteCursor = v;
+            invalidate();
+        }
+    }
+
+    public boolean isShowRemoteCursor() {
+        return showRemoteCursor;
+    }
+
     public void updateRegion(int[] pixels, int l, int t, int r, int b) {
-        if (bitmap == null) return;
+        if (tiles == null) return;
         l = Math.max(0, l);
         t = Math.max(0, t);
         r = Math.min(fbWidth, r);
         b = Math.min(fbHeight, b);
         if (l >= r || t >= b) return;
         int stride = fbWidth;
-        int offset = t * stride + l;
-        bitmap.setPixels(pixels, offset, stride, l, t, r - l, b - t);
-        invalidate();
+        int cy0 = t / TILE, cy1 = (b - 1) / TILE;
+        int cx0 = l / TILE, cx1 = (r - 1) / TILE;
+        for (int cy = cy0; cy <= cy1; cy++) {
+            int ty = cy * TILE;
+            for (int cx = cx0; cx <= cx1; cx++) {
+                int tx = cx * TILE;
+                Bitmap tb = tiles[cy * cols + cx];
+                if (tb == null) continue;
+                int x0 = Math.max(l, tx);
+                int x1 = Math.min(r, tx + tb.getWidth());
+                int y0 = Math.max(t, ty);
+                int y1 = Math.min(b, ty + tb.getHeight());
+                if (x0 >= x1 || y0 >= y1) continue;
+                tb.setPixels(pixels, y0 * stride + x0, stride, x0 - tx, y0 - ty, x1 - x0, y1 - y0);
+            }
+        }
+        // 只重绘脏区域对应的视图范围 (无纹理重传的块不重绘也无所谓, 但脏区重绘更省)
+        float[] pts = {l, t, r, b};
+        drawMatrix.mapPoints(pts);
+        invalidate((int) Math.floor(Math.min(pts[0], pts[2])) - 1,
+                (int) Math.floor(Math.min(pts[1], pts[3])) - 1,
+                (int) Math.ceil(Math.max(pts[0], pts[2])) + 1,
+                (int) Math.ceil(Math.max(pts[1], pts[3])) + 1);
     }
 
-    public void setCursor(int[] argb, int w, int h, int x, int y, boolean visible) {
-        if (argb != null && w > 0 && h > 0) {
-            cursorPixels = argb;
-            cursorW = w;
-            cursorH = h;
-            cursorBitmap = Bitmap.createBitmap(argb, w, h, Bitmap.Config.ARGB_8888);
+    /**
+     * 远程光标更新 (来自 RdpClient 的 fastpath/slowpath 指针 PDU):
+     * - argb != null && w>0 && h>0: 新的自定义光标图像, hotX/hotY 为热点;
+     * - hotX == 0 && hotY == 0 && w == 0 && h == 0 && x < 0: 恢复系统默认箭头;
+     * - x >= 0 && y >= 0: 更新远程光标位置 (热点所在远程坐标);
+     * - visible=false: 隐藏光标。
+     */
+    public void setCursor(int[] argb, int w, int h, int x, int y, int hotX, int hotY, boolean visible) {
+        if (!visible) {
+            if (cursorVisible && showRemoteCursor) invalidate();
+            cursorVisible = false;
+            return;
         }
-        cursorVisible = visible;
-        if (x >= 0) {
+        if (argb != null && w > 0 && h > 0) {
+            try {
+                cursorBitmap = Bitmap.createBitmap(argb, w, h, Bitmap.Config.ARGB_8888);
+                cursorW = w;
+                cursorH = h;
+                cursorHotX = Math.max(0, Math.min(w - 1, hotX));
+                cursorHotY = Math.max(0, Math.min(h - 1, hotY));
+                cursorDefault = false;
+            } catch (Throwable t) {
+                DebugLog.e("创建光标位图失败 " + w + "x" + h, t);
+            }
+        } else if (w == 0 && h == 0 && hotX == 0 && hotY == 0 && x < 0) {
+            // 服务器切换回系统默认箭头
+            cursorBitmap = null;
+            cursorDefault = true;
+            cursorHotX = 0;
+            cursorHotY = 0;
+        }
+        if (x >= 0 && y >= 0) {
             cursorPos.set(x, y);
         }
-        invalidate();
+        cursorVisible = true;
+        // 远程光标被隐藏(只用电视自带指针)时无需重绘, 省掉每次光标移动的全屏重绘
+        if (showRemoteCursor) invalidate();
+    }
+
+    public float[] getCursorState() {
+        return new float[]{cursorPos.x, cursorPos.y, cursorVisible ? 1 : 0,
+                cursorBitmap != null ? cursorBitmap.getWidth() : 0,
+                cursorBitmap != null ? cursorBitmap.getHeight() : 0, cursorHotX, cursorHotY,
+                cursorDefault ? 1 : 0};
     }
 
     public void setScaleMode(int mode) {
@@ -149,7 +253,7 @@ public final class DesktopView extends View {
     }
 
     private void computeMatrix() {
-        if (bitmap == null || getWidth() == 0 || getHeight() == 0) return;
+        if (tiles == null || getWidth() == 0 || getHeight() == 0) return;
         float vw = getWidth(), vh = getHeight();
         float sx = 1, sy = 1;
         if (scaleMode == SCALE_FIT) {
@@ -193,14 +297,86 @@ public final class DesktopView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        if (bitmap == null) return;
+        if (tiles == null) return;
+        long t0 = System.nanoTime();
         canvas.drawColor(0xFF101010);
-        canvas.drawBitmap(bitmap, drawMatrix, null);
-        if (cursorVisible && cursorBitmap != null && touchMode == TOUCH_POINTER) {
+        canvas.save();
+        canvas.concat(drawMatrix);
+        for (int cy = 0; cy < rows; cy++) {
+            for (int cx = 0; cx < cols; cx++) {
+                Bitmap tb = tiles[cy * cols + cx];
+                if (tb != null) canvas.drawBitmap(tb, cx * TILE, cy * TILE, null);
+            }
+        }
+        canvas.restore();
+        long t1 = System.nanoTime();
+        statDrawCount++;
+        statDrawNs += (t1 - t0);
+        if (statLastDrawStartNs != 0) {
+            statIntervalNs += (t0 - statLastDrawStartNs);
+            statIntervalCount++;
+        }
+        statLastDrawStartNs = t0;
+        if (statDrawCount >= 100) {
+            DebugLog.d("渲染统计: 每100次绘制 平均绘制耗时=" + (statDrawNs / 100 / 1000000) + "ms"
+                    + " 平均帧间隔=" + (statIntervalCount > 0 ? (statIntervalNs / statIntervalCount / 1000000) : -1) + "ms"
+                    + " 硬件加速=" + isHardwareAccelerated()
+                    + " 视图=" + getWidth() + "x" + getHeight()
+                    + " 分块=" + cols + "x" + rows);
+            statDrawCount = 0;
+            statDrawNs = 0;
+            statIntervalNs = 0;
+            statIntervalCount = 0;
+        }
+        if (cursorVisible && showRemoteCursor) {
             float[] pt = {cursorPos.x, cursorPos.y};
             drawMatrix.mapPoints(pt);
-            canvas.drawBitmap(cursorBitmap, pt[0], pt[1], cursorPaint);
+            float s = drawMatrix.mapRadius(1f);
+            if (s <= 0.01f) s = 1f;
+            if (cursorBitmap != null && !cursorDefault) {
+                canvas.save();
+                canvas.translate(pt[0], pt[1]);
+                canvas.scale(s, s);
+                canvas.translate(-cursorHotX, -cursorHotY);
+                canvas.drawBitmap(cursorBitmap, 0, 0, cursorPaint);
+                canvas.restore();
+            } else {
+                drawDefaultCursor(canvas, pt[0], pt[1], s);
+            }
         }
+    }
+
+    /** 内置白色箭头光标 (服务器尚未下发光标图像, 或切换为系统默认箭头时使用)。 */
+    private void drawDefaultCursor(Canvas canvas, float px, float py, float s) {
+        if (defaultCursorPath == null) {
+            android.graphics.Path p = new android.graphics.Path();
+            p.moveTo(0f, 0f);
+            p.lineTo(0f, 17f);
+            p.lineTo(4.6f, 13.2f);
+            p.lineTo(7.4f, 19.2f);
+            p.lineTo(10.1f, 18f);
+            p.lineTo(7.3f, 12.1f);
+            p.lineTo(12.8f, 12.1f);
+            p.close();
+            defaultCursorPath = p;
+        }
+        canvas.save();
+        canvas.translate(px, py);
+        canvas.scale(s, s);
+        cursorPaint.setStyle(Paint.Style.FILL);
+        cursorPaint.setColor(0xFFFFFFFF);
+        canvas.drawPath(defaultCursorPath, cursorPaint);
+        cursorPaint.setStyle(Paint.Style.STROKE);
+        cursorPaint.setStrokeWidth(1.4f);
+        cursorPaint.setColor(0xFF000000);
+        canvas.drawPath(defaultCursorPath, cursorPaint);
+        cursorPaint.setStyle(Paint.Style.FILL);
+        canvas.restore();
+    }
+
+    /** 当前帧缓冲快照 (供调试 /screen 使用, 不含缩放)。 */
+    public Bitmap snapshotFrame() {
+        return (tiles != null && tiles.length > 0) ? tiles[0] : null;
     }
 
     /** Convert a view point to remote desktop coordinates. */
@@ -214,7 +390,22 @@ public final class DesktopView extends View {
 
     // ---------- input to remote ----------
     private void mouseMove(float x, float y) {
-        if (client != null) client.sendMouse(RdpClientHelper.PTR_MOVE, (int) x, (int) y);
+        if (client == null) return;
+        int ix = (int) x, iy = (int) y;
+        long now = System.nanoTime();
+        if (now - lastMoveSendNs >= 12 * 1000000L) {
+            lastMoveSendNs = now;
+            pendingMoveX = -1;
+            client.sendMouse(RdpClientHelper.PTR_MOVE, ix, iy);
+        } else {
+            // 10ms 内的高频悬停移动先攒着, 只补发最后位置, 避免移动包把点击包挤在队列里
+            pendingMoveX = ix;
+            pendingMoveY = iy;
+            if (!moveFlushScheduled) {
+                moveFlushScheduled = true;
+                postDelayed(moveFlush, 12);
+            }
+        }
     }
 
     private void mouseButton(int flags, float x, float y) {
@@ -239,13 +430,162 @@ public final class DesktopView extends View {
         if (client != null) client.sendWheel(0, delta, (int) x, (int) y);
     }
 
-    // ---------- touch handling ----------
+    // ---------- touch / mouse handling ----------
+    private static final java.lang.reflect.Method MOTION_GET_BUTTON;
+    static {
+        java.lang.reflect.Method m = null;
+        try {
+            m = MotionEvent.class.getMethod("getButton");
+        } catch (Throwable ignored) {
+        }
+        MOTION_GET_BUTTON = m;
+    }
+
+    /** MotionEvent.getButton() (API 14+), 用反射兜底避免个别旧 android.jar 缺该方法。 */
+    private static int motionButton(MotionEvent ev) {
+        if (MOTION_GET_BUTTON == null) return 0;
+        try {
+            Object r = MOTION_GET_BUTTON.invoke(ev);
+            return r instanceof Integer ? ((Integer) r).intValue() : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static boolean isMouseEvent(MotionEvent ev) {
+        return (ev.getSource() & android.view.InputDevice.SOURCE_MOUSE) == android.view.InputDevice.SOURCE_MOUSE;
+    }
+
+    /**
+     * 物理鼠标 / 飞鼠: 必须使用事件自身的屏幕坐标换算远程坐标,
+     * 不能用指针模式下的虚拟光标 cursorPos (它初始固定在 100,100, 且鼠标悬停不会更新它),
+     * 否则点哪儿都只会点到 (100,100), 表现为"鼠标点击无效"。
+     */
+    private boolean handleMouseEvent(MotionEvent ev, int action) {
+        float[] p = toRemote(ev.getX(), ev.getY());
+        lastRemote.set(p[0], p[1]);
+        cursorPos.set(p[0], p[1]);
+        cursorVisible = true;
+        switch (action) {
+            case MotionEvent.ACTION_DOWN: {
+                // getButton() 才是"本次按下的那个键"; 部分 4.4 盒子 getButtonState() 在按下瞬间为 0 或不准
+                int bs = motionButton(ev);
+                if (bs == 0) bs = ev.getButtonState();
+                if ((bs & MotionEvent.BUTTON_PRIMARY) != 0 || bs == 0) {
+                    leftDown = true;
+                    mouseMove(p[0], p[1]);
+                    mouseButton(RdpClientHelper.PTR_BUTTON1_DOWN, p[0], p[1]);
+                    DebugLog.d("鼠标左键按下 x=" + (int) p[0] + " y=" + (int) p[1]);
+                } else if ((bs & MotionEvent.BUTTON_SECONDARY) != 0) {
+                    rightButtonDown = true;
+                    mouseMove(p[0], p[1]);
+                    mouseButton(RdpClientHelper.PTR_BUTTON2_DOWN, p[0], p[1]);
+                    DebugLog.d("鼠标右键按下 x=" + (int) p[0] + " y=" + (int) p[1]);
+                } else if ((bs & MotionEvent.BUTTON_TERTIARY) != 0) {
+                    mouseMove(p[0], p[1]);
+                    mouseButton(RdpClientHelper.PTR_BUTTON3_DOWN, p[0], p[1]);
+                } else {
+                    mouseMove(p[0], p[1]);
+                }
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                int flags = RdpClientHelper.PTR_MOVE;
+                if (leftDown) flags |= RdpClientHelper.PTR_BUTTON1;
+                else if (rightButtonDown) flags |= RdpClientHelper.PTR_BUTTON2;
+                if (client != null) client.sendMouse(flags, (int) p[0], (int) p[1]);
+                break;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL: {
+                if (leftDown) {
+                    mouseButton(RdpClientHelper.PTR_BUTTON1_UP, p[0], p[1]);
+                    leftDown = false;
+                    DebugLog.d("鼠标左键抬起 x=" + (int) p[0] + " y=" + (int) p[1]);
+                } else if (rightButtonDown) {
+                    mouseButton(RdpClientHelper.PTR_BUTTON2_UP, p[0], p[1]);
+                    rightButtonDown = false;
+                }
+                break;
+            }
+        }
+        if (showRemoteCursor) invalidate();
+        return true;
+    }
+
+    /** 鼠标悬停移动 / 滚轮 (Android 把鼠标移动作为 HOVER_MOVE 的 generic motion 事件派发)。 */
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent ev) {
+        try {
+            if (isMouseEvent(ev)) {
+                int action = ev.getActionMasked();
+                if (action == MotionEvent.ACTION_HOVER_MOVE || action == MotionEvent.ACTION_HOVER_ENTER) {
+                    float[] p = toRemote(ev.getX(), ev.getY());
+                    lastRemote.set(p[0], p[1]);
+                    cursorPos.set(p[0], p[1]);
+                    cursorVisible = true;
+                    mouseMove(p[0], p[1]);
+                    if (showRemoteCursor) invalidate();
+                    return true;
+                }
+                if (action == MotionEvent.ACTION_SCROLL) {
+                    float v = ev.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                    if (v == 0) v = ev.getAxisValue(MotionEvent.AXIS_HSCROLL);
+                    if (v != 0) {
+                        float[] p = toRemote(ev.getX(), ev.getY());
+                        cursorPos.set(p[0], p[1]);
+                        int delta = Math.round(v * 120f);
+                        if (delta == 0) delta = v > 0 ? 120 : -120;
+                        wheel(delta, p[0], p[1]);
+                    }
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            DebugLog.e("鼠标移动/滚轮处理失败", t);
+        }
+        return super.onGenericMotionEvent(ev);
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
         try {
-            scaleGestures.onTouchEvent(ev);
-            gestures.onTouchEvent(ev);
         int action = ev.getActionMasked();
+        if (isMouseEvent(ev)) {
+            return handleMouseEvent(ev, action);
+        }
+        // 消费物理鼠标的右键, 避免 Android 默认处理 (如退出)
+        if (action == MotionEvent.ACTION_DOWN
+                && (ev.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
+            float[] p = toRemote(ev.getX(), ev.getY());
+            lastRemote.set(p[0], p[1]);
+            rightButtonDown = true;
+            mouseMove(p[0], p[1]);
+            mouseButton(RdpClientHelper.PTR_BUTTON2_DOWN, p[0], p[1]);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP && rightButtonDown) {
+            rightButtonDown = false;
+            float[] p = toRemote(ev.getX(), ev.getY());
+            lastRemote.set(p[0], p[1]);
+            mouseMove(p[0], p[1]);
+            mouseButton(RdpClientHelper.PTR_BUTTON2_UP, p[0], p[1]);
+            return true;
+        }
+        // 非右键: 交给手势检测器处理 (缩放/平移/点击)
+        if (action == MotionEvent.ACTION_DOWN) {
+            touchDownX = ev.getX();
+            touchDownY = ev.getY();
+            touchDownTime = SystemClock.uptimeMillis();
+            touchMoved = false;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (Math.abs(ev.getX() - touchDownX) > 8 || Math.abs(ev.getY() - touchDownY) > 8) {
+                touchMoved = true;
+            }
+        }
+        scaleGestures.onTouchEvent(ev);
+        gestures.onTouchEvent(ev);
         switch (action) {
             case MotionEvent.ACTION_POINTER_DOWN:
                 if (ev.getPointerCount() == 2) {
@@ -256,6 +596,7 @@ public final class DesktopView extends View {
                         leftDown = false;
                     }
                 }
+                touchMoved = true; // 多指不当点击
                 break;
             case MotionEvent.ACTION_MOVE: {
                 if (ev.getPointerCount() == 2) {
@@ -275,6 +616,27 @@ public final class DesktopView extends View {
                     mouseButton(RdpClientHelper.PTR_BUTTON1_UP, lastRemote.x, lastRemote.y);
                     leftDown = false;
                 }
+                // 可靠点击: 单指、未移动、短时间、无缩放, ACTION_UP 时直接发左键
+                if (action == MotionEvent.ACTION_UP && !touchMoved && ev.getPointerCount() == 1
+                        && !scaleGestures.isInProgress()) {
+                    long dt = SystemClock.uptimeMillis() - touchDownTime;
+                    if (dt < 800) {
+                        float[] p;
+                        if (touchMode == TOUCH_POINTER && !Prefs.isTv(getContext())) {
+                            p = new float[]{cursorPos.x, cursorPos.y};
+                        } else {
+                            // TV 上即使处于指针模式, 也按实际点击位置下发, 避免固定点到 (100,100)
+                            p = toRemote(ev.getX(), ev.getY());
+                            cursorPos.set(p[0], p[1]);
+                            cursorVisible = true;
+                        }
+                        lastRemote.set(p[0], p[1]);
+                        mouseMove(p[0], p[1]);
+                        mouseButton(RdpClientHelper.PTR_BUTTON1_DOWN, p[0], p[1]);
+                        mouseButton(RdpClientHelper.PTR_BUTTON1_UP, p[0], p[1]);
+                        DebugLog.d("触摸点击已发送 x=" + (int)p[0] + " y=" + (int)p[1]);
+                    }
+                }
                 draggingViewport = false;
                 break;
         }
@@ -285,6 +647,9 @@ public final class DesktopView extends View {
     }
 
     private final PointF lastRemote = new PointF();
+    private float touchDownX, touchDownY;
+    private long touchDownTime;
+    private boolean touchMoved;
 
     private final class GestureListener implements GestureDetector.OnGestureListener {
         public boolean onDown(MotionEvent e) {
@@ -333,7 +698,7 @@ public final class DesktopView extends View {
                 if (e.getPointerCount() > 1 || scaleGestures.isInProgress()) return;
                 float[] p = toRemote(e.getX(), e.getY());
                 lastRemote.set(p[0], p[1]);
-                if (touchMode == TOUCH_POINTER) {
+                if (touchMode == TOUCH_POINTER && !Prefs.isTv(getContext())) {
                     p = new float[]{cursorPos.x, cursorPos.y};
                 }
                 // 长按 = 右键
@@ -353,20 +718,7 @@ public final class DesktopView extends View {
 
     private final class DoubleTapListener implements GestureDetector.OnDoubleTapListener {
         public boolean onDoubleTap(MotionEvent e) {
-            if (scaleGestures.isInProgress()) return true;
-            float[] p;
-            if (touchMode == TOUCH_POINTER) {
-                p = new float[]{cursorPos.x, cursorPos.y};
-            } else {
-                p = toRemote(e.getX(), e.getY());
-            }
-            lastRemote.set(p[0], p[1]);
-            // 双击 = 左键双击 (两连击)
-            mouseMove(p[0], p[1]);
-            for (int i = 0; i < 2; i++) {
-                mouseButton(RdpClientHelper.PTR_BUTTON1_DOWN, p[0], p[1]);
-                mouseButton(RdpClientHelper.PTR_BUTTON1_UP, p[0], p[1]);
-            }
+            // 双击由两次快速单击组成, 此处不额外处理
             return true;
         }
 
@@ -375,21 +727,7 @@ public final class DesktopView extends View {
         }
 
         public boolean onSingleTapConfirmed(MotionEvent e) {
-            try {
-                if (scaleGestures.isInProgress()) return true;
-                float[] p;
-                if (touchMode == TOUCH_POINTER) {
-                    p = new float[]{cursorPos.x, cursorPos.y};
-                } else {
-                    p = toRemote(e.getX(), e.getY());
-                }
-                lastRemote.set(p[0], p[1]);
-                mouseMove(p[0], p[1]);
-                mouseButton(RdpClientHelper.PTR_BUTTON1_DOWN, p[0], p[1]);
-                mouseButton(RdpClientHelper.PTR_BUTTON1_UP, p[0], p[1]);
-            } catch (Throwable t) {
-                DebugLog.e("单击失败", t);
-            }
+            // 点击改为在 onTouchEvent 中直接处理, 避免手势检测器延迟/不可靠
             return true;
         }
     }
@@ -482,24 +820,65 @@ public final class DesktopView extends View {
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            // 有的盒子上鼠标右键会被系统翻译成"返回键": 识别出来转发为远程右键(弹出右键菜单)
+            if (event != null && (event.getSource() & android.view.InputDevice.SOURCE_MOUSE) != 0) {
+                if (event.getRepeatCount() == 0) {
+                    sendRightClickAt(cursorPos.x, cursorPos.y);
+                }
+                return true;
+            }
+            return true; // 消费, 避免 Android 退出
+        }
         if (handleKey(keyCode, event, false)) return true;
         return super.onKeyDown(keyCode, event);
     }
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) return true;
         if (handleKey(keyCode, event, true)) return true;
         return super.onKeyUp(keyCode, event);
     }
 
-    /** TV 遥控: D-pad 移动鼠标, OK 点击, MENU 右键。 */
+    /** 在指定远程坐标点一次右键 (按下+抬起)。 */
+    public void sendRightClickAt(float x, float y) {
+        if (client == null) return;
+        int ix = (int) x, iy = (int) y;
+        client.sendMouse(RdpClientHelper.PTR_MOVE, ix, iy);
+        client.sendMouse(RdpClientHelper.PTR_BUTTON2_DOWN, ix, iy);
+        client.sendMouse(RdpClientHelper.PTR_BUTTON2_UP, ix, iy);
+        DebugLog.d("发送右键(菜单) x=" + ix + " y=" + iy);
+    }
+
+    /** 按一下 Win 键 (打开/关闭开始菜单)。 */
+    public void sendWinTap() {
+        if (client == null) return;
+        client.sendKey(Keymaps.KBD_EXTENDED, 0x5B);
+        client.sendKey(Keymaps.KBD_RELEASE | Keymaps.KBD_EXTENDED, 0x5B);
+        DebugLog.d("发送 Win 键");
+    }
+
+    /** 判断按键是否来自真正的电脑键盘 (USB 键盘/无线键盘接收器), 而不是电视遥控器的方向键。 */
+    private static boolean isAlphaKeyboard(KeyEvent event) {
+        try {
+            android.view.InputDevice d = event != null ? event.getDevice() : null;
+            return d != null && d.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** TV 遥控: D-pad 移动鼠标, OK 点击, MENU 右键; 真键盘: 方向键/回车直接发键盘按键给远程。 */
     private boolean handleKey(int keyCode, KeyEvent event, boolean up) {
         if (client == null) return false;
+        boolean alphaKb = isAlphaKeyboard(event);
         switch (keyCode) {
             case KeyEvent.KEYCODE_DPAD_UP:
             case KeyEvent.KEYCODE_DPAD_DOWN:
             case KeyEvent.KEYCODE_DPAD_LEFT:
             case KeyEvent.KEYCODE_DPAD_RIGHT: {
+                if (alphaKb) break; // 真键盘的方向键: 走下面的 scancode 映射, 发真正的方向键给 Windows
                 if (up) return true;
                 float step = 16;
                 if (event != null && event.getRepeatCount() > 4) step = 48;
@@ -517,6 +896,14 @@ public final class DesktopView extends View {
                 return true;
             }
             case KeyEvent.KEYCODE_DPAD_CENTER: {
+                if (alphaKb) {
+                    // 很多电视盒子把 USB 键盘的回车键也映射成 DPAD_CENTER: 按真回车发
+                    boolean hadLatch = !up && sendLatchPresses(true);
+                    client.sendKey(up ? Keymaps.KBD_RELEASE : 0, 0x1C);
+                    if (hadLatch && up) sendLatchPresses(false);
+                    if (up && hasLatches()) clearLatches();
+                    return true;
+                }
                 int flags = up ? RdpClientHelper.PTR_BUTTON1_UP : RdpClientHelper.PTR_BUTTON1_DOWN;
                 mouseMove(cursorPos.x, cursorPos.y);
                 mouseButton(flags, cursorPos.x, cursorPos.y);

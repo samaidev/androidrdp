@@ -301,6 +301,25 @@ public final class Updater {
 
     private static Info fetchInfo(Context ctx) throws Exception {
         String urlStr = Prefs.getUpdateUrl(ctx);
+        try {
+            return fetchInfoFrom(urlStr);
+        } catch (Exception e) {
+            // 默认 GitHub 地址在部分老系统上 TLS 握手失败时, 退回局域网更新服务
+            if (urlStr != null && Prefs.DEFAULT_UPDATE_URL.equals(urlStr.trim())) {
+                for (String alt : Prefs.OLD_DEFAULT_UPDATE_URLS) {
+                    try {
+                        Info info = fetchInfoFrom(alt);
+                        DebugLog.d("检查更新: GitHub 不可用, 已改用 " + alt);
+                        return info;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            throw e;
+        }
+    }
+
+    private static Info fetchInfoFrom(String urlStr) throws Exception {
         if (urlStr == null || urlStr.trim().isEmpty()) throw new Exception("未配置更新地址");
         URL u = new URL(urlStr.trim());
         HttpURLConnection conn = open(urlStr, 5000, 8000);

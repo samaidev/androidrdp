@@ -151,6 +151,7 @@ public final class RdpDr {
     private final Map<Integer, Handle> handles = new HashMap<Integer, Handle>();
     private int nextFileId = 1;
 
+    private int dbgOther;
     private boolean haveServerCaps;
     private boolean haveClientId;
     private boolean devicesAnnounced;
@@ -214,7 +215,13 @@ public final class RdpDr {
         try {
             int component = Stream.u16(data, 0);
             int pakid = Stream.u16(data, 2);
-            if (component != CTYP_CORE) return;
+            if (component != CTYP_CORE) {
+                if (dbgOther < 4) {
+                    dbgOther++;
+                    log("RDPDR 丢弃非 core 包: len=" + data.length + " comp=0x" + Integer.toHexString(component));
+                }
+                return;
+            }
             Stream s = new Stream(data, data.length);
             s.pos = 4;
             switch (pakid) {
@@ -249,6 +256,10 @@ public final class RdpDr {
                     onIrp(s);
                     break;
                 default:
+                    if (dbgOther < 4) {
+                        dbgOther++;
+                        log("RDPDR 未知 pakid=0x" + Integer.toHexString(pakid) + " len=" + data.length);
+                    }
                     break;
             }
         } catch (Throwable t) {

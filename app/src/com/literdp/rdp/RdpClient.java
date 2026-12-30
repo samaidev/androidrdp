@@ -644,6 +644,7 @@ public final class RdpClient {
             });
             rdpDr.setClientName(cfg.clientName);
             if (!rdpDr.hasDevices()) rdpDr = null;
+            log("RDPDR 初始化: " + (rdpDr != null ? "磁盘 " + rdpDr.describe() : "无可用磁盘"));
         }
         int[] channels = rdpdrChannelId > 0
                 ? new int[]{userId, ioChannelId, cliprdrChannelId, rdpdrChannelId}
@@ -1823,12 +1824,27 @@ public final class RdpClient {
         }
     }
 
+    private int dbgRdpdrRx;
+    private int dbgCliprdrRx;
+    private int dbgUnknownChanRx;
+
+    private static String hexHead(byte[] b, int off, int n) {
+        StringBuilder hx = new StringBuilder();
+        int m = Math.min(n, 40);
+        for (int i = 0; i < m; i++) hx.append(String.format("%02x", b[off + i] & 0xFF));
+        return hx.toString();
+    }
+
     /** 接收 rdpdr 通道数据: 去掉/重组 CHANNEL_PDU_HEADER 后交给 RdpDr 解析。 */
     private void handleRdpdrChannel(Stream s) {
         int len = s.remaining();
         if (len <= 0) return;
         byte[] b = new byte[len];
         System.arraycopy(s.data, s.pos, b, 0, len);
+        if (dbgRdpdrRx < 8) {
+            dbgRdpdrRx++;
+            log("RDPDR 通道收到 " + len + "B: " + hexHead(b, 0, len));
+        }
         // 有的服务端直接发裸 RDPDR 包(无分片头): 以组件号判断
         if (len >= 4) {
             int comp = Stream.u16(b, 0);
@@ -1840,7 +1856,10 @@ public final class RdpClient {
         if (len < 8) return;
         int total = Stream.u32(b, 0);
         int flags = Stream.u32(b, 4);
-        if (total < 0 || total > 4 * 1024 * 1024) return;
+        if (total < 0 || total > 4 * 1024 * 1024) {
+            logW("RDPDR 通道头异常 total=" + total + " flags=" + flags + " len=" + len);
+            return;
+        }
         rdpdrIn.write(b, 8, len - 8);
         if ((flags & 0x00000002) != 0) {
             byte[] full = rdpdrIn.toByteArray();
@@ -1851,7 +1870,11 @@ public final class RdpClient {
 
     private void dispatchRdpdr(byte[] packet) {
         RdpDr d = rdpDr;
-        if (d != null && packet != null && packet.length > 0) {
+        if (d == null) {
+            logW("RDPDR 未启用, 丢弃 " + (packet == null ? 0 : packet.length) + "B");
+            return;
+        }
+        if (packet != null && packet.length > 0) {
             d.onPacket(packet);
         }
     }
@@ -1866,19 +1889,41 @@ public final class RdpClient {
     public void sendLocalClipboardList() {
         if (!isClipboardReady()) return;
         try {
-            sendChannelData(cliprdrChannelId, ClipRdr.buildFormatList(false));
+            sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatList(false));
             log("剪贴板: 已通知远程本机剪贴板有新文本");
         } catch (Throwable ignored) {
         }
     }
 
+    /**
+     * 计算剪贴板数据正文起点: 服务端静态通道数据带 8 字节 CHANNEL_PDU_HEADER,
+     * 少数实现不带; 用 msgType 范围 (1..7) 自动判断。返回 {offset, length}。
+     */
+    private static int[] cliprdrBody(byte[] data, int off, int len) {
+        if (len >= 16) {
+            int t = Stream.u32(data, off);
+            int fl = Stream.u32(data, off + 4);
+            int mt = Stream.u16(data, off + 8);
+            if (t >= 8 && t <= 4 * 1024 * 1024 && (fl & 0x03) != 0 && mt >= 1 && mt <= 7) {
+                return new int[]{off + 8, len - 8};
+            }
+        }
+        return new int[]{off, len};
+    }
+
     private void handleCliprdr(Stream s) {
         try {
-            int[] h = ClipRdr.parseHeader(s.data, s.pos, s.remaining());
+            int[] bl = cliprdrBody(s.data, s.pos, s.remaining());
+            if (dbgCliprdrRx < 6) {
+                dbgCliprdrRx++;
+                log("剪贴板通道收到 " + s.remaining() + "B: " + hexHead(s.data, s.pos, s.remaining())
+                        + " body=" + bl[1]);
+            }
+            int[] h = ClipRdr.parseHeader(s.data, bl[0], bl[1]);
             if (h == null) return;
             int msgType = h[0];
             int flags = h[1];
-            int dataLen = Math.min(h[2], s.length - h[3]);
+            int dataLen = Math.max(0, Math.min(h[2], bl[1] - 8));
             int dataPos = h[3];
             switch (msgType) {
                 case ClipRdr.CB_MONITOR_READY:
@@ -1897,10 +1942,10 @@ public final class RdpClient {
                         if (formatId == ClipRdr.CF_UNICODETEXT) hasText = true;
                         p += 4;
                     }
-                    sendChannelData(cliprdrChannelId, ClipRdr.buildFormatListResponse());
+                    sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatListResponse());
                     if (hasText) {
                         // 自动向远程要文本 → DATA_RESPONSE 里会回调 onClipboardText 写入电视剪贴板
-                        sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataRequest(ClipRdr.CF_UNICODETEXT));
+                        sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataRequest(ClipRdr.CF_UNICODETEXT));
                     }
                     break;
                 }
@@ -1910,13 +1955,13 @@ public final class RdpClient {
                         if (formatId == ClipRdr.CF_UNICODETEXT) {
                             byte[] text = listener.onRequestClipboardText();
                             if (text == null || text.length <= 2) {
-                                sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataFail());
+                                sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataFail());
                             } else {
-                                sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataResponse(text));
+                                sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataResponse(text));
                                 log("剪贴板: 已发送本机文本给远程 (" + (text.length - 2) / 2 + " 字)");
                             }
                         } else {
-                            sendChannelData(cliprdrChannelId, ClipRdr.buildFormatDataFail());
+                            sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataFail());
                         }
                     }
                     break;
@@ -1981,6 +2026,10 @@ public final class RdpClient {
                             handleSlowpathPdu(p);
                         }
                     }
+                } else if (dbgUnknownChanRx < 8) {
+                    dbgUnknownChanRx++;
+                    logW("收到未知通道数据 cid=" + channelId + " len=" + h[2]
+                            + " head=" + hexHead(lastSdinBody, h[1], h[2]));
                 }
             } catch (java.io.InterruptedIOException e) {
                 // 读超时: 会话中长时间无数据, 属正常; 但连续超时说明链路异常

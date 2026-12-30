@@ -72,7 +72,7 @@ public final class Prefs {
     /** 默认从 GitHub 仓库 update.json 检查更新 (tag 发布时由 CI 自动生成)。 */
     public static final String DEFAULT_UPDATE_URL =
             "https://raw.githubusercontent.com/samaidev/androidrdp/main/update.json";
-    private static final String[] OLD_DEFAULT_UPDATE_URLS = {
+    static final String[] OLD_DEFAULT_UPDATE_URLS = {
             "http://192.168.3.16:8090/update.json",
             "http://192.168.3.16:8091/update.json"
     };

@@ -27,6 +27,18 @@ public class SettingsActivity extends Activity {
         final android.widget.EditText etUpdateUrl = (android.widget.EditText) findViewById(R.id.etUpdateUrl);
         final CheckBox cbAutoUpdate = (CheckBox) findViewById(R.id.cbAutoUpdate);
         final android.widget.TextView tvUpdateStatus = (android.widget.TextView) findViewById(R.id.tvUpdateStatus);
+        final CheckBox cbUsbRedirect = (CheckBox) findViewById(R.id.cbUsbRedirect);
+        final android.widget.TextView tvUsbStatus = (android.widget.TextView) findViewById(R.id.tvUsbStatus);
+        if (cbUsbRedirect != null) {
+            cbUsbRedirect.setChecked(Prefs.getUsbRedirect(this));
+            cbUsbRedirect.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                public void onCheckedChanged(CompoundButton b, boolean checked) {
+                    Prefs.setUsbRedirect(SettingsActivity.this, checked);
+                    refreshUsbStatus(tvUsbStatus);
+                }
+            });
+        }
+        refreshUsbStatus(tvUsbStatus);
 
         ArrayAdapter<CharSequence> sa = ArrayAdapter.createFromResource(this,
                 R.array.scale_modes, android.R.layout.simple_spinner_item);
@@ -134,6 +146,27 @@ public class SettingsActivity extends Activity {
         etPort.setText(String.valueOf(port));
         DebugServer.apply(this);
         refreshDebugAddr(tvAddr);
+    }
+
+    private void refreshUsbStatus(android.widget.TextView tv) {
+        if (tv == null) return;
+        if (!Prefs.getUsbRedirect(this)) {
+            tv.setText(R.string.usb_off);
+            return;
+        }
+        java.util.List<UsbStorage.Drive> usb = UsbStorage.find(
+                android.os.Environment.getExternalStorageDirectory() == null ? null
+                        : android.os.Environment.getExternalStorageDirectory().getAbsolutePath());
+        if (usb.isEmpty()) {
+            tv.setText(R.string.usb_none);
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (UsbStorage.Drive d : usb) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append(getString(R.string.usb_found, d.name + ": " + d.path));
+            }
+            tv.setText(sb.toString());
+        }
     }
 
     private void refreshUpdateStatus(android.widget.TextView tv) {

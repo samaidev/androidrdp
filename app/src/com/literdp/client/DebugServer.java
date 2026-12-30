@@ -389,6 +389,7 @@ public final class DebugServer {
         if ("/input".equals(path)) return inputTest(p);
         if ("/update".equals(path)) return updateInfo();
         if ("/update/install".equals(path)) return updateInstall();
+        if ("/usb".equals(path)) return usbInfo();
         if ("/orders".equals(path)) return ordersDiag();
         if ("/raworders".equals(path)) return rawOrders(p);
         return "ERROR: 未知路径 " + path + "\n\n" + helpText();
@@ -413,7 +414,44 @@ public final class DebugServer {
                 + "GET /screen[?w=800]                返回电视端当前远程桌面画面 (JPEG 截图)\n"
                 + "GET /update                       检查更新服务并返回服务器/当前版本信息\n"
                 + "GET /update/install               检查更新; 若有新版本则后台下载并调起系统安装器\n"
+                + "GET /usb                          查看 U 盘共享开关与检测到的 U 盘挂载目录\n"
                 + "提示: 参数值需要 URL 编码 (密码里的 & = # 等)。\n";
+    }
+
+    private static String usbInfo() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("== USB 共享到远程 Windows ==\n");
+        sb.append("usbRedirect: ").append(appCtx == null ? "?" : Prefs.getUsbRedirect(appCtx)).append('\n');
+        String internal = null;
+        try {
+            if (appCtx != null && android.os.Environment.getExternalStorageDirectory() != null) {
+                internal = android.os.Environment.getExternalStorageDirectory().getAbsolutePath();
+            }
+        } catch (Throwable ignored) {
+        }
+        java.util.List<UsbStorage.Drive> usb = UsbStorage.find(internal);
+        sb.append("detected: ").append(usb.size()).append('\n');
+        for (UsbStorage.Drive d : usb) {
+            sb.append("  ").append(d.name).append(" -> ").append(d.path)
+                    .append(" [").append(d.fs).append("]\n");
+        }
+        sb.append("internalStorage: ").append(internal == null ? "?" : internal).append('\n');
+        sb.append("\n== /proc/mounts (相关行) ==\n");
+        try {
+            java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader("/proc/mounts"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                String l = line.toLowerCase();
+                if (l.contains("/mnt") || l.contains("/storage") || l.contains("/media")
+                        || l.contains("/usb") || l.contains("udisk") || l.contains("/sd")) {
+                    sb.append(line).append('\n');
+                }
+            }
+            br.close();
+        } catch (Throwable t) {
+            sb.append("读取失败: ").append(t).append('\n');
+        }
+        return sb.toString();
     }
 
     private static String infoText() {
@@ -744,6 +782,19 @@ public final class DebugServer {
         cfg.colorDepth = parseInt(param(p, "depth", String.valueOf(cfg.colorDepth)), cfg.colorDepth);
         cfg.trustAll = !"0".equals(param(p, "trust", "1"));
         cfg.clientName = "LiteRDP-DebugTest";
+        if (appCtx != null && Prefs.getUsbRedirect(appCtx) && !"0".equals(param(p, "usb", "1"))) {
+            java.util.List<UsbStorage.Drive> usb = UsbStorage.find(
+                    android.os.Environment.getExternalStorageDirectory() == null ? null
+                            : android.os.Environment.getExternalStorageDirectory().getAbsolutePath());
+            if (!usb.isEmpty()) {
+                cfg.drivePaths = new String[usb.size()];
+                cfg.driveNames = new String[usb.size()];
+                for (int i = 0; i < usb.size(); i++) {
+                    cfg.drivePaths[i] = usb.get(i).path;
+                    cfg.driveNames[i] = usb.get(i).name;
+                }
+            }
+        }
         int timeoutSec = clamp(parseInt(param(p, "timeout", "25"), 25), 3, 90);
         boolean waitLatency = "1".equals(param(p, "lat", "0"));
         if (cfg.host.isEmpty()) {

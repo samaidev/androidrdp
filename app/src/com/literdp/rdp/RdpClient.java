@@ -193,6 +193,10 @@ public final class RdpClient {
     private int userId;
     private int ioChannelId = Mcs.MCS_GLOBAL_CHANNEL_ID;
     private int cliprdrChannelId = -1;
+    private int rdpdrChannelId = -1;
+    private RdpDr rdpDr;
+    /** rdpdr 通道分片重组缓冲 (CHANNEL_PDU_HEADER 分包时使用)。 */
+    private final java.io.ByteArrayOutputStream rdpdrIn = new java.io.ByteArrayOutputStream();
     private volatile boolean sessionActive;
     private int bitmapUpdates;
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -268,6 +272,9 @@ public final class RdpClient {
         public boolean enableFontSmoothing;
         public boolean disableCursorShadow;
         public String clientName = "LiteRDP";
+        /** 磁盘重定向: 本地目录路径与在远程显示的盘符名 (如电视 U 盘), 为空则不启用。 */
+        public String[] drivePaths;
+        public String[] driveNames;
     }
 
     // ---------- lifecycle ----------
@@ -559,10 +566,12 @@ public final class RdpClient {
     // ---------- MCS ----------
     private void doMcs(int selectedProtocol) throws IOException {
         setState(STATE_MCS, "MCS/GCC 建立中");
-        int chanCount = 1;
-        String[] names = {"cliprdr"};
-        int[] options = {ClipRdr.CHANNEL_OPTION_INITIALIZED | ClipRdr.CHANNEL_OPTION_ENCRYPT_RDP
-                | ClipRdr.CHANNEL_OPTION_COMPRESS_RDP};
+        boolean wantDrive = cfg.drivePaths != null && cfg.drivePaths.length > 0;
+        int chanCount = wantDrive ? 2 : 1;
+        String[] names = wantDrive ? new String[]{"cliprdr", "rdpdr"} : new String[]{"cliprdr"};
+        int clipOpt = ClipRdr.CHANNEL_OPTION_INITIALIZED | ClipRdr.CHANNEL_OPTION_ENCRYPT_RDP
+                | ClipRdr.CHANNEL_OPTION_COMPRESS_RDP;
+        int[] options = wantDrive ? new int[]{clipOpt, clipOpt} : new int[]{clipOpt};
         byte[] gccBlocks = Gcc.writeClientDataBlocks(cfg.width, cfg.height, cfg.colorDepth,
                 cfg.clientName, selectedProtocol, chanCount, names, options);
         byte[] gccReq = Gcc.writeConferenceCreateRequest(gccBlocks);
@@ -622,7 +631,23 @@ public final class RdpClient {
 
         cliprdrChannelId = (sg.channelIds != null && sg.channelIds.length > 0)
                 ? sg.channelIds[0] : Mcs.MCS_GLOBAL_CHANNEL_ID + 1;
-        int[] channels = {userId, ioChannelId, cliprdrChannelId};
+        rdpdrChannelId = (wantDrive && sg.channelIds != null && sg.channelIds.length > 1)
+                ? sg.channelIds[1] : -1;
+        if (wantDrive && rdpdrChannelId <= 0) {
+            logW("服务器未分配 rdpdr 通道, 本次会话不启用磁盘重定向");
+        }
+        if (rdpdrChannelId > 0) {
+            rdpDr = new RdpDr(cfg.driveNames, cfg.drivePaths, new RdpDr.Sender() {
+                public void send(byte[] data) {
+                    sendChannelPacket(rdpdrChannelId, data);
+                }
+            });
+            rdpDr.setClientName(cfg.clientName);
+            if (!rdpDr.hasDevices()) rdpDr = null;
+        }
+        int[] channels = rdpdrChannelId > 0
+                ? new int[]{userId, ioChannelId, cliprdrChannelId, rdpdrChannelId}
+                : new int[]{userId, ioChannelId, cliprdrChannelId};
         for (int ch : channels) {
             transport.write(Mcs.buildChannelJoinRequest(userId, ch));
             byte[] cjcf = readMcsPacket();
@@ -630,7 +655,7 @@ public final class RdpClient {
             log("Join " + ch + " -> result=" + r[0] + " initiator=" + r[1] + " cid=" + r[2]);
         }
         log("MCS 完成: userId=" + userId + " 通道加入成功 (io=" + ioChannelId
-                + ", cliprdr=" + cliprdrChannelId + ")");
+                + ", cliprdr=" + cliprdrChannelId + ", rdpdr=" + rdpdrChannelId + ")");
 
         // 标准 RDP 安全: 发送 Client Random (RSA 加密, SEC_EXCHANGE_PKT)
         if (standardSecurity && sec != null && sec.encryptionMethod != 0) {
@@ -756,6 +781,10 @@ public final class RdpClient {
             int channelId = h[0];
             if (channelId == cliprdrChannelId) {
                 handleCliprdr(s);
+                continue;
+            }
+            if (channelId == rdpdrChannelId && rdpdrChannelId > 0) {
+                handleRdpdrChannel(s);
                 continue;
             }
             if (channelId < 0) {
@@ -1776,6 +1805,57 @@ public final class RdpClient {
         }
     }
 
+    /** 发送静态虚拟通道数据: 加 CHANNEL_PDU_HEADER(totalLength, flags) 并按 1600 字节分片。 */
+    private void sendChannelPacket(int channelId, byte[] data) {
+        if (data == null) return;
+        final int chunk = 1600;
+        int total = data.length;
+        int off = 0;
+        while (off < total) {
+            int n = Math.min(chunk, total - off);
+            int flags = (off == 0 ? 0x00000001 : 0) | (off + n == total ? 0x00000002 : 0);
+            Stream s = new Stream(8 + n);
+            s.w32(total);
+            s.w32(flags);
+            s.writeBytes(data, off, n);
+            sendChannelData(channelId, s.trim());
+            off += n;
+        }
+    }
+
+    /** 接收 rdpdr 通道数据: 去掉/重组 CHANNEL_PDU_HEADER 后交给 RdpDr 解析。 */
+    private void handleRdpdrChannel(Stream s) {
+        int len = s.remaining();
+        if (len <= 0) return;
+        byte[] b = new byte[len];
+        System.arraycopy(s.data, s.pos, b, 0, len);
+        // 有的服务端直接发裸 RDPDR 包(无分片头): 以组件号判断
+        if (len >= 4) {
+            int comp = Stream.u16(b, 0);
+            if (comp == 0x4472 || comp == 0x5052) {
+                dispatchRdpdr(b);
+                return;
+            }
+        }
+        if (len < 8) return;
+        int total = Stream.u32(b, 0);
+        int flags = Stream.u32(b, 4);
+        if (total < 0 || total > 4 * 1024 * 1024) return;
+        rdpdrIn.write(b, 8, len - 8);
+        if ((flags & 0x00000002) != 0) {
+            byte[] full = rdpdrIn.toByteArray();
+            rdpdrIn.reset();
+            dispatchRdpdr(full);
+        }
+    }
+
+    private void dispatchRdpdr(byte[] packet) {
+        RdpDr d = rdpDr;
+        if (d != null && packet != null && packet.length > 0) {
+            d.onPacket(packet);
+        }
+    }
+
     // ---------- clipboard ----------
     /** 剪贴板通道是否就绪 (MONITOR_READY 之后)。 */
     public boolean isClipboardReady() {
@@ -1890,6 +1970,8 @@ public final class RdpClient {
                     handleFastpath();
                 } else if (channelId == cliprdrChannelId) {
                     handleCliprdr(s);
+                } else if (channelId == rdpdrChannelId && rdpdrChannelId > 0) {
+                    handleRdpdrChannel(s);
                 } else if (channelId == ioChannelId) {
                     Pdu p = parseIoPdu(s);
                     if (p != null) {

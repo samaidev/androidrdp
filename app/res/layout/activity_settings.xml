@@ -37,6 +37,20 @@
             android:text="@string/field_keep_on"
             android:checked="true" />
 
+        <CheckBox android:id="@+id/cbUsbRedirect"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/field_usb_redirect"
+            android:checked="true" />
+
+        <TextView android:id="@+id/tvUsbStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:textSize="12sp"
+            android:text="@string/usb_none" />
+
         <CheckBox android:id="@+id/cbDebugServer"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

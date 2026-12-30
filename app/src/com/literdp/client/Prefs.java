@@ -90,6 +90,10 @@ public final class Prefs {
     }
     public static void setUpdateUrl(Context c, String v) { sp(c).edit().putString("updateUrl", v == null ? "" : v.trim()).apply(); }
 
+    /** 是否把电视 U 盘共享到远程 Windows (RDP 磁盘重定向)。 */
+    public static boolean getUsbRedirect(Context c) { return sp(c).getBoolean("usbRedirect", true); }
+    public static void setUsbRedirect(Context c, boolean v) { sp(c).edit().putBoolean("usbRedirect", v).apply(); }
+
     public static boolean getAutoUpdate(Context c) { return sp(c).getBoolean("autoUpdate", true); }
     public static void setAutoUpdate(Context c, boolean v) { sp(c).edit().putBoolean("autoUpdate", v).apply(); }
 

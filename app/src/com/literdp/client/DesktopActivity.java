@@ -261,6 +261,25 @@ public class DesktopActivity extends Activity implements RdpListener {
         cfg.disableTheming = con.disableTheming;
         cfg.enableFontSmoothing = con.enableFontSmoothing;
         cfg.clientName = "LiteRDP-Android";
+        if (Prefs.getUsbRedirect(this)) {
+            java.util.List<UsbStorage.Drive> usb = UsbStorage.find(
+                    android.os.Environment.getExternalStorageDirectory() == null ? null
+                            : android.os.Environment.getExternalStorageDirectory().getAbsolutePath());
+            if (!usb.isEmpty()) {
+                cfg.drivePaths = new String[usb.size()];
+                cfg.driveNames = new String[usb.size()];
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < usb.size(); i++) {
+                    cfg.drivePaths[i] = usb.get(i).path;
+                    cfg.driveNames[i] = usb.get(i).name;
+                    if (sb.length() > 0) sb.append(", ");
+                    sb.append(usb.get(i).name).append('=').append(usb.get(i).path);
+                }
+                DebugLog.d("USB 共享到远程: " + sb);
+            } else {
+                DebugLog.d("USB 共享: 未检测到 U 盘");
+            }
+        }
 
         client = new RdpClient(cfg, this);
         desktopView.setClient(client);

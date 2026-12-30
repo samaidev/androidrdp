@@ -1,8 +1,8 @@
 {
-  "versionCode": 37,
-  "versionName": "1.3.6",
-  "url": "https://github.com/samaidev/androidrdp/releases/download/v1.3.6/androidrdp.apk",
+  "versionCode": 38,
+  "versionName": "1.3.7",
+  "url": "https://github.com/samaidev/androidrdp/releases/download/v1.3.7/androidrdp.apk",
   "size": 300576,
-  "sha256": "eb9ea3e51e2169d05a71f0ad1df7171c847bace48485a5974c868514530a2d4f",
-  "notes": "自动构建的签名 APK。版本 1.3.6 (37)。下载 androidrdp.apk 安装。"
+  "sha256": "cc8c1b605e1b2996c5ad9536f7e98c046fa4f3626e3a8d9c61196d5b51f83fe7",
+  "notes": "自动构建的签名 APK。版本 1.3.7 (38)。下载 androidrdp.apk 安装。"
 }

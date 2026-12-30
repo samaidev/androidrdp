@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_JAVA="${SDK_JAVA:-/tmp/sdk/jdk-17.0.21.1+2}"
 SDK_PLATFORM="${SDK_PLATFORM:-/tmp/sdk/plat/android-13}"
 SDK_BT="${SDK_BT:-/tmp/sdk/bt/android-14}"
-OUT_APK="${1:-$ROOT/LiteRDP.apk}"
+OUT_APK="${1:-$ROOT/androidrdp.apk}"
 
 JAVA_BIN="$SDK_JAVA/bin"
 JAVAC="$JAVA_BIN/javac"

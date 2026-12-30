@@ -470,6 +470,11 @@ public final class DebugServer {
                     .append(" frameStart=").append(cc.orders.dbgFrameStart)
                     .append(" frameEnd=").append(cc.orders.dbgFrameEnd).append('\n');
             sb.append("firstInputPdu: ").append(cc.dbgFirstInputPduHex).append('\n');
+            sb.append("publishedFrames: ").append(cc.dbgPublishedFrames)
+                    .append(" ordersParseAvgMs: ")
+                    .append(cc.dbgOrdersParseCount > 0 ? (cc.dbgOrdersParseNs / cc.dbgOrdersParseCount / 100000) / 10.0 : -1)
+                    .append(" ordersParseLastMs: ")
+                    .append((cc.dbgLastOrdersParseNs / 100000) / 10.0).append('\n');
             sb.append("perf: ").append(cc.dbgPerf).append('\n');
             sb.append("latencyMs: ").append(cc.getLatencyMs()).append('\n');
         }

@@ -91,6 +91,8 @@ public final class Orders {
     // ---------- Frame Marker (altsec order 0x0D, 协商 ALTSEC_FRAME_MARKER_SUPPORT 后服务器发送) ----------
     /** 服务器已开始一帧、尚未发 Frame Marker END：期间先不呈现，避免扫描线式半帧刷新 */
     public volatile boolean frameOpen;
+    /** 最近一次 Frame Marker START 的时刻 (ms), 用于丢失 END 时兜底放行。 */
+    public volatile long frameOpenAtMs;
     public volatile boolean frameMarkerSeen;
     public volatile int dbgFrameStart, dbgFrameEnd;
 
@@ -126,6 +128,7 @@ public final class Orders {
                     int action = s.u32();
                     frameMarkerSeen = true;
                     if (action == 0) {
+                        frameOpenAtMs = System.currentTimeMillis();
                         frameOpen = true;
                         dbgFrameStart++;
                     } else if (action == 1) {

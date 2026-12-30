@@ -66,25 +66,20 @@ public class DesktopActivity extends Activity implements RdpListener {
     // 显示统计: 从收到帧到 UI 线程执行的排队等待 / 写入分块位图耗时 / 被合并掉的旧帧数
     private long statFrameNs, statWaitNs, statApplyNs, statFrames, statMerged;
     private long frameFirstAt, frameDueAt;
+    /** 从"完整帧"快照复制出来的脏区域像素 (避免 UI 直接读后台线程正在写的帧缓冲)。 */
+    private int[] presentScratch;
 
     private final Runnable frameRunnable = new Runnable() {
         public void run() {
-            // Frame Marker 门控：协商 ALTSEC_FRAME_MARKER_SUPPORT 后，服务器会用 START/END 标出一帧边界。
-            // 若当前还在一帧中间（只收到窗口的部分条带），先不画，过 3ms 再看；收到 END 就整帧一次性画出来。
-            // 最多等 120ms 兜底，防止任何异常导致一直不刷新。
-            long gateNow = SystemClock.uptimeMillis();
-            boolean waitFrame;
-            synchronized (dirtyLock) {
-                waitFrame = client != null && client.isFrameOpen() && (gateNow - frameFirstAt) < 120;
-                if (waitFrame && !framePosted) framePosted = true;
-            }
-            if (waitFrame) {
-                ui.postDelayed(this, 3);
-                return;
-            }
             int l, t, r, b;
             long t0 = System.nanoTime();
             synchronized (dirtyLock) {
+                if (!framePosted) return;
+                long now = SystemClock.uptimeMillis();
+                if (now < frameDueAt) {
+                    ui.postDelayed(this, Math.max(1, frameDueAt - now));
+                    return;
+                }
                 framePosted = false;
                 l = dirtyL;
                 t = dirtyT;
@@ -99,7 +94,15 @@ public class DesktopActivity extends Activity implements RdpListener {
             try {
                 if (progressDialog != null) dismissProgress();
                 if (client != null && desktopView != null && r > l && b > t) {
-                    desktopView.updateRegion(client.fb.pixels, l, t, r, b);
+                    int rw = r - l, rh = b - t;
+                    if (presentScratch == null || presentScratch.length < rw * rh) {
+                        presentScratch = new int[rw * rh];
+                    }
+                    if (client.copyPresentRegion(l, t, r, b, presentScratch)) {
+                        desktopView.updateRegionRegion(presentScratch, rw, l, t, r, b);
+                    } else {
+                        desktopView.updateRegion(client.fb.pixels, l, t, r, b);
+                    }
                 }
             } catch (Throwable t2) {
                 DebugLog.e("画面更新失败 rect=" + l + "," + t + "," + r + "," + b, t2);
@@ -792,12 +795,11 @@ public class DesktopActivity extends Activity implements RdpListener {
     }
 
     public void onFrameUpdated(final int l, final int t, final int r, final int b) {
-        // 帧合并: Windows 重绘大窗口时会拆成很多条带依次发来, 如果每来一条就画一次,
-        // 看起来就像扫描线一行行刷出来。这里攒一下: 等 8ms 没有新数据(同一帧的条带在局域网里
-        // 几毫秒内就到齐), 或最多等 42ms(持续拖动窗口时保证约 24fps 以上, 不会卡成 11fps)再整体画一次。
-        // 说明: 之前的 20ms/90ms 在换成网线后服务器发得更快, 持续动画时总撞到 90ms 上限,
-        // 画面反而只有 ~11fps 显得一跳一跳像扫描; 上限降到 42ms 后流畅很多。
-        final long QUIET_MS = 6, MAX_MS = 24;
+        // 每个回调都是服务器的一个"完整帧"(RdpClient 已按 Frame Marker 攒好并做了快照)。
+        // 但服务器做一次重绘(窗口缩放/滚动)时会把画面拆成多个完整帧连续发来, 每到一帧就画
+        // 仍会看到扫描线式刷新。这里按"安静期 + 最大延迟"合并: 同一波连续帧攒到 16ms 没有
+        // 新帧, 或最多等 50ms(持续动画时约 20fps, 保证不卡), 再一次性把最新画面画出来。
+        final long QUIET_MS = 16, MAX_MS = 50;
         long now = SystemClock.uptimeMillis();
         boolean repost = false;
         long due = 0;

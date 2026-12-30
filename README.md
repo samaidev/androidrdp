@@ -47,7 +47,7 @@ curl "http://192.168.3.14:8899/rdptest?host=192.168.3.10&user=Administrator&pass
 
 ## 快速开始
 
-1. 在手机/电视上安装 `LiteRDP.apk`
+1. 在手机/电视上安装 `androidrdp.apk`
 2. 点击「＋ 添加连接」，填写 Windows 电脑的 IP、用户名、密码
    （Windows 需开启远程桌面：设置 → 系统 → 远程桌面）
 3. 点击连接即可
@@ -62,7 +62,7 @@ curl "http://192.168.3.14:8899/rdptest?host=192.168.3.10&user=Administrator&pass
 ```bash
 # 设置 SDK 路径（默认 /tmp/sdk 下）
 SDK_JAVA=/path/to/jdk-17 SDK_PLATFORM=/path/to/platforms/android-13 \
-SDK_BT=/path/to/build-tools/34 scripts/build_apk.sh out/LiteRDP.apk
+SDK_BT=/path/to/build-tools/34 scripts/build_apk.sh out/androidrdp.apk
 ```
 
 JVM 冒烟测试（MD4/RC4/HMAC/DER/NTLMv2/MCS 编码）：

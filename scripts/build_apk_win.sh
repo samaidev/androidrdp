@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_JAVA="${SDK_JAVA:-}"
 SDK_PLATFORM="${SDK_PLATFORM:-}"
 SDK_BT="${SDK_BT:-}"
-OUT_APK="${1:-$ROOT/LiteRDP.apk}"
+OUT_APK="${1:-$ROOT/androidrdp.apk}"
 
 JAVA_BIN="$SDK_JAVA/bin"
 JAVAC="$(cygpath -m "$JAVA_BIN/javac.exe")"

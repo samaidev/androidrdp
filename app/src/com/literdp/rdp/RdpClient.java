@@ -981,6 +981,7 @@ public final class RdpClient {
                 Stream u = new Stream(fastBuf, dataOff, size);
                 switch (updateCode) {
                     case 0x0: // orders (无 pad2Octets)
+                        long ot0 = System.nanoTime();
                         try {
                             if (orders.dbgRawFirstBlock == null) {
                                 int rn = Math.min(size, 16000);
@@ -1002,6 +1003,7 @@ public final class RdpClient {
                         } catch (Exception e) {
                             logW("orders 解析异常: " + exBrief(e));
                         }
+                        noteOrdersParse(ot0);
                         notifyFrame();
                         break;
                     case 0x1: // bitmap: data = updateType(2) + bitmap update
@@ -1218,6 +1220,7 @@ public final class RdpClient {
                 handleBitmapUpdate(s);
                 break;
             case UPDATETYPE_ORDERS:
+                long sot0 = System.nanoTime();
                 try {
                     if (!loggedSlowOrders) {
                         loggedSlowOrders = true;
@@ -1243,6 +1246,7 @@ public final class RdpClient {
                 } catch (Exception e) {
                     logW("慢速 orders 解析异常: " + exBrief(e));
                 }
+                noteOrdersParse(sot0);
                 notifyFrame();
                 break;
             case UPDATETYPE_PALETTE: {
@@ -1424,10 +1428,61 @@ public final class RdpClient {
         }
     }
 
+    // ---------- 完整帧发布 (双缓冲) ----------
+    // 后台读线程只在"完整帧"边界把变化区域同步到 presentPixels; UI 线程只从 presentPixels 取图。
+    // 这样 UI 不会读到服务器发到一半的帧, 服务器把一次重绘拆成多条带/多帧连续发来时,
+    // 也不会把半帧刷出来造成"扫描线"式显示。
+    private final Object presentLock = new Object();
+    private int[] presentPixels;
+    public volatile long dbgPublishedFrames = 0;
+    public volatile long dbgOrdersParseNs = 0;
+    public volatile long dbgOrdersParseCount = 0;
+    public volatile long dbgLastOrdersParseNs = 0;
+
+    private void noteOrdersParse(long t0) {
+        long dt = System.nanoTime() - t0;
+        dbgOrdersParseNs += dt;
+        dbgOrdersParseCount++;
+        dbgLastOrdersParseNs = dt;
+    }
+
     private void notifyFrame() {
+        // Frame Marker 门控: 服务器正在发一帧中间时先不发布, 攒到 END 再整帧发布一次。
+        // 兜底 400ms: 万一 END 丢失也不会卡住画面。
+        if (orders.frameMarkerSeen && orders.frameOpen
+                && (System.currentTimeMillis() - orders.frameOpenAtMs) < 400) {
+            return;
+        }
         int[] d = new int[4];
-        if (fb.takeDirty(d)) {
-            listener.onFrameUpdated(d[0], d[1], d[2], d[3]);
+        if (!fb.takeDirty(d)) return;
+        synchronized (presentLock) {
+            if (presentPixels == null || presentPixels.length != fb.pixels.length) {
+                presentPixels = new int[fb.pixels.length];
+                System.arraycopy(fb.pixels, 0, presentPixels, 0, fb.pixels.length);
+            } else {
+                int w = fb.width;
+                int len = d[2] - d[0];
+                for (int y = d[1]; y < d[3]; y++) {
+                    int off = y * w + d[0];
+                    System.arraycopy(fb.pixels, off, presentPixels, off, len);
+                }
+            }
+        }
+        dbgPublishedFrames++;
+        listener.onFrameUpdated(d[0], d[1], d[2], d[3]);
+    }
+
+    /** 把已发布的完整帧的指定区域复制到 dst (行宽 = r-l), 供 UI 线程安全读取。 */
+    public boolean copyPresentRegion(int l, int t, int r, int b, int[] dst) {
+        synchronized (presentLock) {
+            if (presentPixels == null || dst == null) return false;
+            int w = fb.width;
+            int rw = r - l;
+            if (rw <= 0 || b <= t || dst.length < rw * (b - t)) return false;
+            for (int y = t; y < b; y++) {
+                System.arraycopy(presentPixels, y * w + l, dst, (y - t) * rw, rw);
+            }
+            return true;
         }
     }
 
@@ -1817,7 +1872,7 @@ public final class RdpClient {
         Thread noFrameWatch = new Thread(new Runnable() {
             public void run() {
                 try { Thread.sleep(15000); } catch (InterruptedException e) { return; }
-                if (running.get() && bitmapUpdates == 0) {
+                if (running.get() && bitmapUpdates == 0 && dbgPublishedFrames == 0) {
                     logW("会话已激活 15 秒但仍未收到任何画面数据 (可能仅黑屏); 请查看后续日志");
                 }
             }

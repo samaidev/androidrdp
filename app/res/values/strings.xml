@@ -2,6 +2,10 @@
 <resources>
     <string name="app_name">轻远程桌面 (RDP)</string>
 
+    <!-- 启动页 -->
+    <string name="splash_url">samai.cc</string>
+    <string name="splash_logo_desc">SamAI Logo</string>
+
     <!-- 主界面 -->
     <string name="add_connection">＋ 添加连接</string>
     <string name="settings">设置</string>

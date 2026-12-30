@@ -37,6 +37,8 @@ public final class DesktopView extends View {
     private boolean showRemoteCursor = true;
     // 渲染统计 (每 100 次绘制输出一次)
     private long statDrawCount, statDrawNs, statIntervalNs, statIntervalCount, statLastDrawStartNs;
+    /** 分块 setPixels 的临时缓冲 (复用, 避免每块分配)。 */
+    private int[] tileScratch;
     // 鼠标移动发送节流 (悬停移动太密集时合并, 只在停滞时补发最后一次位置)
     private long lastMoveSendNs;
     private int pendingMoveX = -1, pendingMoveY = -1;
@@ -174,6 +176,50 @@ public final class DesktopView extends View {
             }
         }
         // 只重绘脏区域对应的视图范围 (无纹理重传的块不重绘也无所谓, 但脏区重绘更省)
+        float[] pts = {l, t, r, b};
+        drawMatrix.mapPoints(pts);
+        invalidate((int) Math.floor(Math.min(pts[0], pts[2])) - 1,
+                (int) Math.floor(Math.min(pts[1], pts[3])) - 1,
+                (int) Math.ceil(Math.max(pts[0], pts[2])) + 1,
+                (int) Math.ceil(Math.max(pts[1], pts[3])) + 1);
+    }
+
+    /**
+     * 用区域快照 (行宽 = regionW, 起点对应远程坐标 l,t) 更新分块位图。
+     * 快照来自完整帧, UI 线程读它不会和后台解码线程抢帧缓冲, 也不会画出半帧。
+     */
+    public void updateRegionRegion(int[] pixels, int regionW, int l, int t, int r, int b) {
+        if (tiles == null || pixels == null || regionW <= 0) return;
+        l = Math.max(0, l);
+        t = Math.max(0, t);
+        r = Math.min(fbWidth, r);
+        b = Math.min(fbHeight, b);
+        if (l >= r || t >= b) return;
+        int cy0 = t / TILE, cy1 = (b - 1) / TILE;
+        int cx0 = l / TILE, cx1 = (r - 1) / TILE;
+        for (int cy = cy0; cy <= cy1; cy++) {
+            int ty = cy * TILE;
+            for (int cx = cx0; cx <= cx1; cx++) {
+                int tx = cx * TILE;
+                Bitmap tb = tiles[cy * cols + cx];
+                if (tb == null) continue;
+                int x0 = Math.max(l, tx);
+                int x1 = Math.min(r, tx + tb.getWidth());
+                int y0 = Math.max(t, ty);
+                int y1 = Math.min(b, ty + tb.getHeight());
+                if (x0 >= x1 || y0 >= y1) continue;
+                int rw = x1 - x0;
+                int th = y1 - y0;
+                if (tileScratch == null || tileScratch.length < rw * th) {
+                    tileScratch = new int[rw * th];
+                }
+                for (int y = y0; y < y1; y++) {
+                    System.arraycopy(pixels, (y - t) * regionW + (x0 - l),
+                            tileScratch, (y - y0) * rw, rw);
+                }
+                tb.setPixels(tileScratch, 0, rw, x0 - tx, y0 - ty, rw, th);
+            }
+        }
         float[] pts = {l, t, r, b};
         drawMatrix.mapPoints(pts);
         invalidate((int) Math.floor(Math.min(pts[0], pts[2])) - 1,

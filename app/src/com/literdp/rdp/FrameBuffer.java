@@ -291,14 +291,37 @@ public final class FrameBuffer {
         if (cachePixels == null || cacheWidth <= 0) return;
         int x0 = Math.max(l, 0), r = Math.min(l + w, width);
         int y0 = Math.max(t, 0), b = Math.min(t + h, height);
-        for (int y = y0; y < b; y++) {
-            for (int x = x0; x < r; x++) {
-                int cx = sx + (x - l), cy = sy + (y - t);
-                if (cx < 0 || cy < 0 || cx >= cacheWidth) continue;
-                int ci = cy * cacheWidth + cx;
-                if (ci >= cachePixels.length) continue;
-                int p = y * width + x;
-                pixels[p] = rop3(pixels[p], cachePixels[ci], rop) | 0xFF000000;
+        int r8 = rop & 0xFF;
+        boolean copy = (r8 == 0xCC || r8 == 0x44) && x0 < r && y0 < b; // SRCCOPY: 整行拷贝
+        if (copy) {
+            int cacheH = cachePixels.length / cacheWidth;
+            int cx = sx + (x0 - l);
+            int dx = x0;
+            if (cx < 0) {
+                dx -= cx;
+                cx = 0;
+            }
+            int cnt = r - dx;
+            if (cx + cnt > cacheWidth) cnt = cacheWidth - cx;
+            if (cnt > 0) {
+                for (int y = y0; y < b; y++) {
+                    int cy = sy + (y - t);
+                    if (cy < 0 || cy >= cacheH) continue;
+                    int srcOff = cy * cacheWidth + cx;
+                    if (srcOff + cnt > cachePixels.length) continue;
+                    System.arraycopy(cachePixels, srcOff, pixels, y * width + dx, cnt);
+                }
+            }
+        } else {
+            for (int y = y0; y < b; y++) {
+                for (int x = x0; x < r; x++) {
+                    int cx = sx + (x - l), cy = sy + (y - t);
+                    if (cx < 0 || cy < 0 || cx >= cacheWidth) continue;
+                    int ci = cy * cacheWidth + cx;
+                    if (ci >= cachePixels.length) continue;
+                    int p = y * width + x;
+                    pixels[p] = rop3(pixels[p], cachePixels[ci], rop) | 0xFF000000;
+                }
             }
         }
         mark(l, t, l + w, t + h);

@@ -55,6 +55,26 @@ curl "http://192.168.3.14:8899/rdptest?host=192.168.3.10&user=Administrator&pass
 > Windows 10/11 默认强制 NLA，直接用「自动协商」即可。若连接很老的系统（XP/2003），
 > 把安全模式改为「标准 RDP 安全」。
 
+## 自动更新与发布
+
+App 默认从 GitHub 仓库的 `update.json` 检查更新：
+`https://raw.githubusercontent.com/samaidev/androidrdp/main/update.json`
+（也可在「设置」里改成局域网更新服务 `scripts/update_server.ps1` 提供的地址）。
+
+CI（`.github/workflows/android.yml`）在推送 `v*` tag 时自动：
+
+1. 运行冒烟测试，构建并用仓库 Secrets 里的密钥签名 APK；
+2. 创建 GitHub Release，上传 `androidrdp.apk` 和 `androidrdp-<tag>.apk`；
+3. 生成 `update.json`（versionCode / versionName / release 下载地址 / size / sha256 / notes）并提交回 `main` 分支。
+
+发布新版本：改 `app/AndroidManifest.xml` 的 `versionCode` / `versionName`，提交后打 tag 并推送：
+
+```bash
+git tag v1.3.5
+# 使用带有 workflow 权限的 GitHub token 推送
+git push origin main --tags
+```
+
 ## 构建
 
 无需 Gradle / Android Studio，只要 JDK 17 + Android SDK 工具（aapt2/d8/apksigner/zipalign）：
@@ -72,7 +92,7 @@ javac -d build/tests app/src/com/literdp/rdp/*.java tests/SmokeTest.java
 java -cp build/tests SmokeTest
 ```
 
-CI 中 `.github/workflows/android.yml` 会在推送 tag（如 `v1.0.1`）时自动构建、签名并发布 Release。
+CI 中 `.github/workflows/android.yml` 会在推送 tag（如 `v1.3.4`）时自动构建、签名、发布 Release 并更新 `update.json`。
 
 ## 项目结构
 

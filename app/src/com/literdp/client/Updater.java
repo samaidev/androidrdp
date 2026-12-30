@@ -13,18 +13,26 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.Socket;
 import java.net.URL;
 import java.security.MessageDigest;
 
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+
 /**
- * 局域网自动更新:
- *   1. 从本机更新服务读取 update.json (默认 http://192.168.3.16:8090/update.json)
+ * 自动更新:
+ *   1. 从 update.json 检查新版本 (默认 GitHub 仓库 samaidev/androidrdp 的 main/update.json,
+ *      tag 发布时由 CI 自动生成; 也可在设置里改成本机更新服务 scripts/update_server.ps1)
  *   2. 若 versionCode 比当前 App 新, 弹窗提示"立即更新"
  *   3. 下载 APK 到应用外部目录并校验, 然后调起系统安装器, 由用户在电视上手动点"安装"
- * 服务端目录结构: update.json + LiteRDP.apk (见 scripts/update_server.ps1)
  */
 public final class Updater {
     public static final String APK_NAME = "LiteRDP-update.apk";
@@ -204,17 +212,103 @@ public final class Updater {
         }
     }
 
+    /** Android 4.4 默认不启用 TLS 1.2, 这里强制开启以访问 GitHub (raw/release 只支持 TLS 1.2+)。 */
+    private static volatile SSLSocketFactory tlsFactory;
+
+    private static SSLSocketFactory tls12Factory() {
+        SSLSocketFactory f = tlsFactory;
+        if (f != null) return f;
+        synchronized (Updater.class) {
+            if (tlsFactory == null) {
+                try {
+                    SSLContext ctx = SSLContext.getInstance("TLS");
+                    ctx.init(null, null, null);
+                    tlsFactory = new Tls12SocketFactory(ctx.getSocketFactory());
+                } catch (Throwable t) {
+                    DebugLog.e("初始化 TLS 失败", t);
+                }
+            }
+            return tlsFactory;
+        }
+    }
+
+    private static final class Tls12SocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory base;
+
+        Tls12SocketFactory(SSLSocketFactory base) { this.base = base; }
+
+        private static Socket enable(Socket s) {
+            if (s instanceof SSLSocket) {
+                SSLSocket ss = (SSLSocket) s;
+                try {
+                    java.util.List<String> use = new java.util.ArrayList<String>();
+                    for (String p : ss.getSupportedProtocols()) {
+                        if ("TLSv1.2".equals(p) || "TLSv1.1".equals(p) || "TLSv1".equals(p)) use.add(p);
+                    }
+                    if (!use.isEmpty()) {
+                        ss.setEnabledProtocols(use.toArray(new String[use.size()]));
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return s;
+        }
+
+        public String[] getDefaultCipherSuites() { return base.getDefaultCipherSuites(); }
+        public String[] getSupportedCipherSuites() { return base.getSupportedCipherSuites(); }
+        public Socket createSocket() throws IOException { return enable(base.createSocket()); }
+        public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
+            return enable(base.createSocket(s, host, port, autoClose));
+        }
+        public Socket createSocket(String host, int port) throws IOException { return enable(base.createSocket(host, port)); }
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+            return enable(base.createSocket(host, port, localHost, localPort));
+        }
+        public Socket createSocket(InetAddress host, int port) throws IOException { return enable(base.createSocket(host, port)); }
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
+            return enable(base.createSocket(address, port, localAddress, localPort));
+        }
+    }
+
+    /** 打开连接并手动跟随重定向 (GitHub release 下载会跳到 objects.githubusercontent.com)。 */
+    private static HttpURLConnection open(String urlStr, int connectMs, int readMs) throws Exception {
+        URL u = new URL(urlStr.trim());
+        for (int hop = 0; hop < 6; hop++) {
+            HttpURLConnection conn = (HttpURLConnection) u.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(connectMs);
+            conn.setReadTimeout(readMs);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            conn.setRequestProperty("User-Agent", "androidrdp-updater");
+            if (conn instanceof HttpsURLConnection) {
+                SSLSocketFactory f = tls12Factory();
+                if (f != null) {
+                    try { ((HttpsURLConnection) conn).setSSLSocketFactory(f); } catch (Throwable ignored) {}
+                }
+            }
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.trim().isEmpty()) throw new Exception("HTTP " + code);
+                u = new URL(u, loc.trim());
+                continue;
+            }
+            return conn;
+        }
+        throw new Exception("重定向次数过多");
+    }
+
     private static Info fetchInfo(Context ctx) throws Exception {
         String urlStr = Prefs.getUpdateUrl(ctx);
         if (urlStr == null || urlStr.trim().isEmpty()) throw new Exception("未配置更新地址");
         URL u = new URL(urlStr.trim());
-        HttpURLConnection conn = (HttpURLConnection) u.openConnection();
-        conn.setConnectTimeout(4000);
-        conn.setReadTimeout(6000);
-        conn.setUseCaches(false);
-        conn.setRequestProperty("Cache-Control", "no-cache");
+        HttpURLConnection conn = open(urlStr, 5000, 8000);
         int code = conn.getResponseCode();
-        if (code != 200) throw new Exception("HTTP " + code);
+        if (code != 200) {
+            conn.disconnect();
+            throw new Exception("HTTP " + code);
+        }
         InputStream in = conn.getInputStream();
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         try {
@@ -334,14 +428,12 @@ public final class Updater {
     }
 
     private static File downloadFile(Context app, Info info, ProgressCallback cb) throws Exception {
-        URL u = new URL(info.apkUrl);
-        HttpURLConnection conn = (HttpURLConnection) u.openConnection();
-        conn.setConnectTimeout(5000);
-        conn.setReadTimeout(20000);
-        conn.setUseCaches(false);
-        conn.setRequestProperty("Cache-Control", "no-cache");
+        HttpURLConnection conn = open(info.apkUrl, 8000, 30000);
         int code = conn.getResponseCode();
-        if (code != 200) throw new Exception("HTTP " + code);
+        if (code != 200) {
+            conn.disconnect();
+            throw new Exception("HTTP " + code);
+        }
         long total = info.size > 0 ? info.size : conn.getContentLength();
         File dir = app.getExternalFilesDir("update");
         if (dir == null) dir = new File(app.getFilesDir(), "update");

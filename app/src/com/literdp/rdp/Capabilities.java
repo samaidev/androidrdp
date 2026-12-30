@@ -152,7 +152,7 @@ public final class Capabilities {
         s.w16(0);              // pad2OctetsA
         s.w16(1);              // maximumOrderLevel
         s.w16(0);              // numberFonts
-        s.w16(0x002A);         // orderFlags: NEGOTIATE | ZEROBOUNDSDELTA | COLORINDEX
+        s.w16(0x002A | 0x0080); // orderFlags: NEGOTIATE | ZEROBOUNDSDELTA | COLORINDEX | ORDER_FLAGS_EXTRA_SUPPORT
         int[] support = new int[32];
         support[0] = 1;   // DstBlt
         support[1] = 1;   // PatBlt / OpaqueRect (同一协商索引)
@@ -160,7 +160,7 @@ public final class Capabilities {
         support[3] = 1;   // MemBlt (位图缓存绘制) —— 标准 mstsc 依赖此项启用缓存订单
         for (int i = 0; i < 32; i++) s.w8(support[i]);
         s.w16(0);              // textFlags
-        s.w16(0);              // orderSupportExFlags
+        s.w16(0x0004);         // orderSupportExFlags: ALTSEC_FRAME_MARKER_SUPPORT (服务器按帧边界发 Frame Marker)
         s.w32(0);              // pad4OctetsB
         s.w32(230400);         // desktopSaveSize
         s.w16(0);              // pad2OctetsC

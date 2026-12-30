@@ -61,6 +61,39 @@ public final class Orders {
     public volatile int dbgMemBlts;
     public volatile int dbgPrimaryOrders;
 
+    // ---------- detailed diagnostics (exposed over debug HTTP /orders) ----------
+    public final int[] dbgTypeCounts = new int[16];
+    public final int[] dbgSecCounts = new int[16];
+    public final int[] dbgBppCounts = new int[33];
+    public final int[] dbgRopCounts = new int[256];
+    public volatile int dbgPlanarOk, dbgPlanarFail, dbgRleOk, dbgRleFail, dbgStoreFail;
+    public volatile int dbgMembltHit, dbgMembltMiss, dbgMembltOffscreen;
+    public volatile int dbgMaxNonBlack;
+    public volatile int dbgFirstTileW, dbgFirstTileH, dbgFirstTileBpp, dbgFirstTileFlags, dbgFirstTileLen;
+    public volatile boolean dbgFirstTileCompressed;
+    public volatile String dbgFirstTileHex = "";
+    public volatile int dbgStoppedType = -1;
+    public volatile int dbgStoppedControl = -1;
+    public volatile int dbgAltsecCount;
+    public volatile String dbgMembltSample = "";
+    private int membltSampleCount;
+    public volatile byte[] dbgRawFirstBlock;
+    public volatile int dbgRawFirstBlockOffset;
+    public final java.util.ArrayList<byte[]> dbgRawBlocks = new java.util.ArrayList<byte[]>();
+    public volatile int dbgCurrentBlockIndex = -1;
+    public volatile int dbgAltsecPos = -1;
+    public volatile int dbgAltsecPrevType = -1;
+    public volatile int dbgAltsecPrevCtrl = -1;
+    public volatile int dbgAltsecBlock = -1;
+    public final int[] dbgDstRopCounts = new int[256];
+    /** 当前主订单类型：ORDER_TYPE_CHANGE 未置位时跨订单、跨数据块沿用上一次的类型（协议规定） */
+    private int curOrderType;
+    // ---------- Frame Marker (altsec order 0x0D, 协商 ALTSEC_FRAME_MARKER_SUPPORT 后服务器发送) ----------
+    /** 服务器已开始一帧、尚未发 Frame Marker END：期间先不呈现，避免扫描线式半帧刷新 */
+    public volatile boolean frameOpen;
+    public volatile boolean frameMarkerSeen;
+    public volatile int dbgFrameStart, dbgFrameEnd;
+
     public Orders(FrameBuffer fb, Cache cache) {
         this.fb = fb;
         this.cache = cache;
@@ -79,14 +112,41 @@ public final class Orders {
             if (s.remaining() < 2) return;
             s.skip(2); // pad2Octets
         }
-        int orderType = 0;
+        int orderType = curOrderType;
+        int entryPos = s.pos;
+        int prevCtrl = -1;
+        int lastOrderType = -1;
         for (int i = 0; i < numOrders; i++) {
             if (s.remaining() < 1) break;
             int control = s.u8();
             if ((control & ORDER_STANDARD) == 0) {
+                int altType = control >> 2;
+                if (altType == 0x0D && s.remaining() >= 4) {
+                    // alternate secondary Frame Marker：action 0=START, 1=END（只带 4 字节 action）
+                    int action = s.u32();
+                    frameMarkerSeen = true;
+                    if (action == 0) {
+                        frameOpen = true;
+                        dbgFrameStart++;
+                    } else if (action == 1) {
+                        frameOpen = false;
+                        dbgFrameEnd++;
+                    }
+                    continue;
+                }
                 // alternate secondary order: not negotiated by us; cannot skip safely
+                dbgAltsecCount++;
+                if (dbgAltsecPos < 0) {
+                    dbgAltsecPos = (s.pos - 1) - entryPos;
+                    dbgAltsecPrevType = lastOrderType;
+                    dbgAltsecPrevCtrl = prevCtrl;
+                    dbgAltsecBlock = dbgCurrentBlockIndex;
+                }
+                if (dbgStoppedControl < 0) dbgStoppedControl = control;
                 break;
             }
+            prevCtrl = control;
+            lastOrderType = orderType;
             if ((control & ORDER_SECONDARY) != 0) {
                 parseSecondary(s);
                 continue;
@@ -96,13 +156,19 @@ public final class Orders {
                 orderType = s.u8();
             }
             int fieldBytes = fieldBytesFor(orderType);
-            if (fieldBytes < 0) break; // unsupported order type, cannot skip
+            if (fieldBytes < 0) { // unsupported order type, cannot skip
+                dbgStoppedType = orderType;
+                dbgStoppedControl = control;
+                break;
+            }
             long fieldFlags = readFieldFlags(s, control, fieldBytes);
             if ((control & ORDER_BOUNDS) != 0 && (control & ORDER_ZERO_BOUNDS_DELTAS) == 0) {
                 skipBounds(s);
             }
             boolean delta = (control & ORDER_DELTA_COORDINATES) != 0;
+            curOrderType = orderType;
             dbgPrimaryOrders++;
+            if (orderType >= 0 && orderType < dbgTypeCounts.length) dbgTypeCounts[orderType]++;
             parsePrimary(s, orderType, fieldFlags, delta);
         }
     }
@@ -151,6 +217,7 @@ public final class Orders {
                 if (has(fields, 3)) dst[2] = coord(s, dst[2], delta);
                 if (has(fields, 4)) dst[3] = coord(s, dst[3], delta);
                 if (has(fields, 5)) dst[4] = s.u8();
+                if (dst[4] >= 0 && dst[4] < dbgDstRopCounts.length) dbgDstRopCounts[dst[4]]++;
                 fb.dstBlt(dst[0], dst[1], dst[2], dst[3], dst[4]);
                 break;
             }
@@ -196,17 +263,29 @@ public final class Orders {
                 if (has(fields, 9)) mem[8] = s.u16();
                 int cacheId = mem[7] & 0xFF;
                 int cacheIndex = mem[8];
-                if (cacheId == 0xFF) break; // offscreen bitmap cache: unsupported
+                if (cacheId == 0xFF) { dbgMembltOffscreen++; break; } // offscreen bitmap cache: unsupported
                 if (cacheIndex == 0x7FFF) cacheIndex = lastIndex(cacheId);
                 Cache.CacheEntry e = cache.getBitmap(cacheId & 0x03, cacheIndex);
-                if (e != null && e.pixels != null && mem[2] > 0 && mem[3] > 0) {
+                if (e == null) {
+                    dbgMembltMiss++;
+                } else if (e.pixels != null && mem[2] > 0 && mem[3] > 0) {
                     // nYSrc is inverted: ActualYSrc = (SourceBitmapHeight - nHeight) - nYSrc
                     int sy = (e.height - mem[3]) - mem[6];
                     if (sy < 0) sy = 0;
                     if (sy >= e.height) sy = e.height - 1;
                     dbgMemBlts++;
+                    dbgMembltHit++;
+                    if (mem[4] >= 0 && mem[4] < dbgRopCounts.length) dbgRopCounts[mem[4]]++;
+                    if (membltSampleCount < 12) {
+                        membltSampleCount++;
+                        dbgMembltSample += "[cid=" + cacheId + " idx=" + cacheIndex + " dst=" + mem[0] + "," + mem[1]
+                                + " sz=" + mem[2] + "x" + mem[3] + " rop=0x" + Integer.toHexString(mem[4])
+                                + " src=" + mem[5] + "," + mem[6] + " tile=" + e.width + "x" + e.height + "]\n";
+                    }
                     fb.memBlt(mem[5], sy, mem[0], mem[1], mem[2], mem[3], mem[4],
                             e.pixels, e.width);
+                } else {
+                    dbgMembltMiss++;
                 }
                 break;
             }
@@ -307,6 +386,7 @@ public final class Orders {
         int end = start + orderLength + 7;
         if (end > s.length) end = s.length;
         if (end < start) end = start;
+        if (type >= 0 && type < dbgSecCounts.length) dbgSecCounts[type]++;
         try {
             switch (type) {
                 case SEC_BITMAP_UNCOMPRESSED:
@@ -383,6 +463,12 @@ public final class Orders {
         if (bitmapLength <= 0 || width <= 0 || height <= 0 || width > 256 || height > 256
                 || bitmapLength > s.remaining()) return;
         byte[] data = s.readBytes(bitmapLength);
+        if (dbgFirstTileLen == 0) {
+            dbgFirstTileW = width; dbgFirstTileH = height; dbgFirstTileBpp = bpp;
+            dbgFirstTileFlags = flags; dbgFirstTileLen = bitmapLength;
+            dbgFirstTileCompressed = compressed;
+            dbgFirstTileHex = hex(data, 96);
+        }
         storeBitmap(cacheId, cacheIndex, width, height, bpp, data, compressed);
     }
 
@@ -410,17 +496,23 @@ public final class Orders {
 
     public void storeBitmap(int cacheId, int cacheIndex, int width, int height, int bpp,
                             byte[] data, boolean compressed) {
-        if (data == null || width <= 0 || height <= 0 || width > 256 || height > 256) return;
+        if (bpp >= 0 && bpp < dbgBppCounts.length) dbgBppCounts[bpp]++;
+        if (data == null || width <= 0 || height <= 0 || width > 256 || height > 256) { dbgStoreFail++; return; }
         int ps = (bpp + 7) / 8;
-        if (ps <= 0 || ps > 4) return;
+        if (ps <= 0 || ps > 4) { dbgStoreFail++; return; }
         if (cacheIndex == 0x7FFF) cacheIndex = lastIndex(cacheId);
         byte[] raw;
         if (compressed) {
             raw = new byte[width * height * ps];
             boolean ok;
-            if (bpp >= 32) ok = PlanarDecompress.decompress(data, data.length, raw, width, height);
-            else ok = BitmapDecompress.decompress(data, data.length, raw, width, height, bpp);
-            if (!ok) return;
+            if (bpp >= 32) {
+                ok = PlanarDecompress.decompress(data, data.length, raw, width, height);
+                if (ok) dbgPlanarOk++; else dbgPlanarFail++;
+            } else {
+                ok = BitmapDecompress.decompress(data, data.length, raw, width, height, bpp);
+                if (ok) dbgRleOk++; else dbgRleFail++;
+            }
+            if (!ok) { dbgStoreFail++; return; }
         } else {
             raw = data;
         }
@@ -446,6 +538,21 @@ public final class Orders {
         }
         cache.putBitmap(cacheId, cacheIndex, width, height, pixels);
         dbgCachedBitmaps++;
+        int nonBlack = 0;
+        for (int i = 0; i < pixels.length; i++) if (pixels[i] != 0xFF000000) nonBlack++;
+        if (nonBlack > dbgMaxNonBlack) dbgMaxNonBlack = nonBlack;
+    }
+
+    public static String hex(byte[] d, int max) {
+        if (d == null) return "";
+        int n = Math.min(d.length, max);
+        StringBuilder sb = new StringBuilder(n * 2);
+        for (int i = 0; i < n; i++) {
+            int v = d[i] & 0xFF;
+            if (v < 16) sb.append('0');
+            sb.append(Integer.toHexString(v));
+        }
+        return sb.toString();
     }
 
     // CACHE_BRUSH_ORDER: cacheIndex(1) bpp(1) cx(1) cy(1) style(1) length(1) data

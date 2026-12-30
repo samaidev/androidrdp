@@ -69,6 +69,19 @@ public class DesktopActivity extends Activity implements RdpListener {
 
     private final Runnable frameRunnable = new Runnable() {
         public void run() {
+            // Frame Marker 门控：协商 ALTSEC_FRAME_MARKER_SUPPORT 后，服务器会用 START/END 标出一帧边界。
+            // 若当前还在一帧中间（只收到窗口的部分条带），先不画，过 3ms 再看；收到 END 就整帧一次性画出来。
+            // 最多等 120ms 兜底，防止任何异常导致一直不刷新。
+            long gateNow = SystemClock.uptimeMillis();
+            boolean waitFrame;
+            synchronized (dirtyLock) {
+                waitFrame = client != null && client.isFrameOpen() && (gateNow - frameFirstAt) < 120;
+                if (waitFrame && !framePosted) framePosted = true;
+            }
+            if (waitFrame) {
+                ui.postDelayed(this, 3);
+                return;
+            }
             int l, t, r, b;
             long t0 = System.nanoTime();
             synchronized (dirtyLock) {
@@ -784,7 +797,7 @@ public class DesktopActivity extends Activity implements RdpListener {
         // 几毫秒内就到齐), 或最多等 42ms(持续拖动窗口时保证约 24fps 以上, 不会卡成 11fps)再整体画一次。
         // 说明: 之前的 20ms/90ms 在换成网线后服务器发得更快, 持续动画时总撞到 90ms 上限,
         // 画面反而只有 ~11fps 显得一跳一跳像扫描; 上限降到 42ms 后流畅很多。
-        final long QUIET_MS = 8, MAX_MS = 42;
+        final long QUIET_MS = 6, MAX_MS = 24;
         long now = SystemClock.uptimeMillis();
         boolean repost = false;
         long due = 0;

@@ -247,6 +247,10 @@ public final class DebugServer {
                 handleScreen(s.getOutputStream(), params);
                 return;
             }
+            if ("/fb.jpg".equals(path)) {
+                handleFbShot(s.getOutputStream(), params);
+                return;
+            }
             String body;
             int code = 200;
             try {
@@ -265,10 +269,45 @@ public final class DebugServer {
         }
     }
 
+    private static void handleFbShot(OutputStream out, Map<String, String> p) throws Exception {
+        com.literdp.rdp.RdpClient cc = currentClient;
+        if (cc == null || cc.fb == null) {
+            sendResponse(out, 200, "ERROR: 当前无会话帧缓冲\n");
+            return;
+        }
+        int w = cc.fb.width, h = cc.fb.height;
+        int[] pix = cc.fb.pixels.clone();
+        try {
+            int maxW = clamp(parseInt(param(p, "w", "800"), 800), 120, 1920);
+            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(pix, w, h,
+                    android.graphics.Bitmap.Config.ARGB_8888);
+            if (maxW < w) {
+                int nh = h * maxW / w;
+                android.graphics.Bitmap scaled = android.graphics.Bitmap.createScaledBitmap(bmp, maxW, nh, true);
+                bmp.recycle();
+                bmp = scaled;
+            }
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bos);
+            bmp.recycle();
+            byte[] jpg = bos.toByteArray();
+            String hdr = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: image/jpeg\r\n"
+                    + "Content-Length: " + jpg.length + "\r\n"
+                    + "Cache-Control: no-store\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(hdr.getBytes("UTF-8"));
+            out.write(jpg);
+            out.flush();
+        } catch (Throwable t) {
+            sendResponse(out, 200, "ERROR: 帧缓冲截图失败: " + t + "\n");
+        }
+    }
+
     private static void handleScreen(OutputStream out, Map<String, String> p) throws Exception {
         ScreenSource src = screenSource;
         if (src == null) {
-            sendResponse(out, 200, "ERROR: 暂无画面提供者 (会话页面未打开)\n");
+            handleFbShot(out, p);
             return;
         }
         int maxW = clamp(parseInt(param(p, "w", "800"), 800), 120, 1920);
@@ -350,6 +389,8 @@ public final class DebugServer {
         if ("/input".equals(path)) return inputTest(p);
         if ("/update".equals(path)) return updateInfo();
         if ("/update/install".equals(path)) return updateInstall();
+        if ("/orders".equals(path)) return ordersDiag();
+        if ("/raworders".equals(path)) return rawOrders(p);
         return "ERROR: 未知路径 " + path + "\n\n" + helpText();
     }
 
@@ -424,7 +465,10 @@ public final class DebugServer {
             sb.append("fastpathCodes: ").append(cc.dbgFastpathCodes).append('\n');
             sb.append("orders: primary=").append(cc.orders.dbgPrimaryOrders)
                     .append(" cachedBitmaps=").append(cc.orders.dbgCachedBitmaps)
-                    .append(" memBlts=").append(cc.orders.dbgMemBlts).append('\n');
+                    .append(" memBlts=").append(cc.orders.dbgMemBlts)
+                    .append(" frameMarker=").append(cc.orders.frameMarkerSeen)
+                    .append(" frameStart=").append(cc.orders.dbgFrameStart)
+                    .append(" frameEnd=").append(cc.orders.dbgFrameEnd).append('\n');
             sb.append("firstInputPdu: ").append(cc.dbgFirstInputPduHex).append('\n');
             sb.append("perf: ").append(cc.dbgPerf).append('\n');
             sb.append("latencyMs: ").append(cc.getLatencyMs()).append('\n');
@@ -571,6 +615,68 @@ public final class DebugServer {
     private static String updateInfo() {
         if (appCtx == null) return "ERROR: 应用上下文不可用";
         return Updater.checkSyncText(appCtx);
+    }
+
+    private static String ordersDiag() {
+        com.literdp.rdp.RdpClient cc = currentClient;
+        if (cc == null) return "ERROR: 当前无会话\n";
+        com.literdp.rdp.Orders o = cc.orders;
+        StringBuilder sb = new StringBuilder();
+        sb.append("primaryOrders=").append(o.dbgPrimaryOrders).append('\n');
+        sb.append("types:");
+        for (int i = 0; i < o.dbgTypeCounts.length; i++)
+            if (o.dbgTypeCounts[i] != 0) sb.append(" t").append(i).append('=').append(o.dbgTypeCounts[i]);
+        sb.append('\n');
+        sb.append("stoppedType=").append(o.dbgStoppedType).append(" stoppedControl=0x")
+                .append(Integer.toHexString(o.dbgStoppedControl & 0xFF)).append(" altsec=")
+                .append(o.dbgAltsecCount).append('\n');
+        sb.append("secTypes:");
+        for (int i = 0; i < o.dbgSecCounts.length; i++)
+            if (o.dbgSecCounts[i] != 0) sb.append(" s").append(i).append('=').append(o.dbgSecCounts[i]);
+        sb.append('\n');
+        sb.append("cachedBitmaps=").append(o.dbgCachedBitmaps).append(" storeFail=").append(o.dbgStoreFail)
+                .append(" planarOk=").append(o.dbgPlanarOk).append(" planarFail=").append(o.dbgPlanarFail)
+                .append(" rleOk=").append(o.dbgRleOk).append(" rleFail=").append(o.dbgRleFail).append('\n');
+        sb.append("bppCounts:");
+        for (int i = 0; i < o.dbgBppCounts.length; i++)
+            if (o.dbgBppCounts[i] != 0) sb.append(" bpp").append(i).append('=').append(o.dbgBppCounts[i]);
+        sb.append('\n');
+        sb.append("maxNonBlackPixels=").append(o.dbgMaxNonBlack).append('\n');
+        sb.append("firstTile: ").append(o.dbgFirstTileW).append('x').append(o.dbgFirstTileH)
+                .append(" bpp=").append(o.dbgFirstTileBpp).append(" flags=0x")
+                .append(Integer.toHexString(o.dbgFirstTileFlags)).append(" len=").append(o.dbgFirstTileLen)
+                .append(" compressed=").append(o.dbgFirstTileCompressed).append('\n');
+        sb.append("firstTileHex=").append(o.dbgFirstTileHex).append('\n');
+        sb.append("memblt: hit=").append(o.dbgMembltHit).append(" miss=").append(o.dbgMembltMiss)
+                .append(" offscreen=").append(o.dbgMembltOffscreen).append('\n');
+        sb.append("rops:");
+        for (int i = 0; i < o.dbgRopCounts.length; i++)
+            if (o.dbgRopCounts[i] != 0) sb.append(" 0x").append(Integer.toHexString(i)).append('=').append(o.dbgRopCounts[i]);
+        sb.append('\n');
+        sb.append("membltSample:\n").append(o.dbgMembltSample);
+        sb.append("rawLen=").append(o.dbgRawFirstBlock == null ? 0 : o.dbgRawFirstBlock.length)
+                .append(" rawOffset=").append(o.dbgRawFirstBlockOffset).append('\n');
+        sb.append("altsecPos=").append(o.dbgAltsecPos).append(" altsecPrevType=").append(o.dbgAltsecPrevType)
+                .append(" altsecPrevCtrl=0x").append(Integer.toHexString(o.dbgAltsecPrevCtrl & 0xFF))
+                .append(" altsecBlock=").append(o.dbgAltsecBlock).append('\n');
+        sb.append("dstRops:");
+        for (int i = 0; i < o.dbgDstRopCounts.length; i++)
+            if (o.dbgDstRopCounts[i] != 0) sb.append(" 0x").append(Integer.toHexString(i)).append('=').append(o.dbgDstRopCounts[i]);
+        sb.append('\n');
+        return sb.toString();
+    }
+
+    private static String rawOrders(Map<String, String> p) {
+        com.literdp.rdp.RdpClient cc = currentClient;
+        if (cc == null) return "ERROR: 当前无会话\n";
+        java.util.List<byte[]> blocks = cc.orders.dbgRawBlocks;
+        int idx = parseInt(param(p, "n", "0"), 0);
+        byte[] b = null;
+        synchronized (blocks) {
+            if (idx >= 0 && idx < blocks.size()) b = blocks.get(idx);
+        }
+        if (b == null) return "EMPTY " + idx + "/" + blocks.size() + "\n";
+        return com.literdp.rdp.Orders.hex(b, b.length) + "\n";
     }
 
     private static String updateInstall() {

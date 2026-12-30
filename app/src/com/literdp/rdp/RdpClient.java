@@ -84,6 +84,11 @@ public final class RdpClient {
         return dbgLatencyMs;
     }
 
+    /** 服务器是否正处于一帧中间 (Frame Marker START 已到、END 未到)：此时暂缓呈现，攒完整帧再画。 */
+    public boolean isFrameOpen() {
+        return orders.frameOpen;
+    }
+
     /** 菜单展开时开启延时测速, 收起时关闭 (关闭后不发任何探测包, 不占资源)。 */
     public void setLatencyProbeEnabled(boolean on) {
         if (probeEnabled == on) return;
@@ -977,6 +982,22 @@ public final class RdpClient {
                 switch (updateCode) {
                     case 0x0: // orders (无 pad2Octets)
                         try {
+                            if (orders.dbgRawFirstBlock == null) {
+                                int rn = Math.min(size, 16000);
+                                byte[] rb = new byte[rn];
+                                System.arraycopy(fastBuf, dataOff, rb, 0, rn);
+                                orders.dbgRawFirstBlock = rb;
+                                orders.dbgRawFirstBlockOffset = 0;
+                            }
+                            if (orders.dbgRawBlocks.size() < 8) {
+                                int rn = Math.min(size, 16000);
+                                byte[] rb = new byte[rn];
+                                System.arraycopy(fastBuf, dataOff, rb, 0, rn);
+                                synchronized (orders.dbgRawBlocks) {
+                                    orders.dbgRawBlocks.add(rb);
+                                    orders.dbgCurrentBlockIndex = orders.dbgRawBlocks.size() - 1;
+                                }
+                            }
                             orders.parseOrders(u, false);
                         } catch (Exception e) {
                             logW("orders 解析异常: " + exBrief(e));
@@ -1201,6 +1222,22 @@ public final class RdpClient {
                     if (!loggedSlowOrders) {
                         loggedSlowOrders = true;
                         log("首次收到慢速通道 orders 更新");
+                    }
+                    if (orders.dbgRawFirstBlock == null && s.remaining() > 0) {
+                        int rn = Math.min(s.remaining(), 16000);
+                        byte[] rb = new byte[rn];
+                        System.arraycopy(s.data, s.pos, rb, 0, rn);
+                        orders.dbgRawFirstBlock = rb;
+                        orders.dbgRawFirstBlockOffset = 1;
+                    }
+                    if (orders.dbgRawBlocks.size() < 8 && s.remaining() > 0) {
+                        int rn = Math.min(s.remaining(), 16000);
+                        byte[] rb = new byte[rn];
+                        System.arraycopy(s.data, s.pos, rb, 0, rn);
+                        synchronized (orders.dbgRawBlocks) {
+                            orders.dbgRawBlocks.add(rb);
+                            orders.dbgCurrentBlockIndex = orders.dbgRawBlocks.size() - 1;
+                        }
                     }
                     orders.parseOrders(s);
                 } catch (Exception e) {

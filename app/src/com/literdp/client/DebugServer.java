@@ -825,7 +825,7 @@ public final class DebugServer {
         cfg.height = clamp(parseInt(param(p, "h", String.valueOf(cfg.height)), cfg.height), 480, 1080);
         cfg.colorDepth = parseInt(param(p, "depth", String.valueOf(cfg.colorDepth)), cfg.colorDepth);
         cfg.trustAll = !"0".equals(param(p, "trust", "1"));
-        cfg.clientName = "LiteRDP-DebugTest";
+        cfg.clientName = "androidRDP-DebugTest";
         if (appCtx != null && Prefs.getUsbRedirect(appCtx) && !"0".equals(param(p, "usb", "1"))) {
             java.util.List<UsbStorage.Drive> usb = UsbStorage.find(
                     android.os.Environment.getExternalStorageDirectory() == null ? null

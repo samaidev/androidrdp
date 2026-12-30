@@ -101,11 +101,11 @@ public final class UsbStorage {
             if (!isParentOfAnother) filtered.add(a);
         }
 
-        // 命名: 第一个叫 USB, 之后 USB2, USB3...
+        // 命名: 远程桌面里显示为 androidRDP, 多个优盘时 androidRDP2/androidRDP3...
         List<Drive> named = new ArrayList<Drive>();
         for (int i = 0; i < filtered.size(); i++) {
             Drive d = filtered.get(i);
-            String name = i == 0 ? "USB" : ("USB" + (i + 1));
+            String name = i == 0 ? "androidRDP" : ("androidRDP" + (i + 1));
             named.add(new Drive(d.path, name, d.fs));
         }
         return named;

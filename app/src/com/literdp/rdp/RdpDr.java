@@ -155,7 +155,7 @@ public final class RdpDr {
     private boolean haveServerCaps;
     private boolean haveClientId;
     private boolean devicesAnnounced;
-    private String clientName = "LiteRDP";
+    private String clientName = "androidRDP";
 
     public RdpDr(String[] names, String[] paths, Sender sender) {
         this.sender = sender;
@@ -182,14 +182,14 @@ public final class RdpDr {
 
     private static String sanitizeDosName(String s) {
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < s.length() && sb.length() < 8; i++) {
+        for (int i = 0; i < s.length() && sb.length() < 15; i++) {
             char c = s.charAt(i);
             if (c > 0x20 && c < 0x7F && c != ':' && c != '<' && c != '>' && c != '"'
                     && c != '/' && c != '\\' && c != '|') {
                 sb.append(c);
             }
         }
-        return sb.length() == 0 ? "USB" : sb.toString();
+        return sb.length() == 0 ? "androidRDP" : sb.toString();
     }
 
     public boolean hasDevices() {
@@ -280,11 +280,15 @@ public final class RdpDr {
         devicesAnnounced = false;
         closeAllHandles();
 
-        // Always report 1.5 (RDP 5.1) so devices are announced right after the
-        // capability exchange (proven rdesktop behaviour).
+        // 回复协商版本: 与 FreeRDP 一致取 min(客户端支持 1.13, 服务端宣告版本)，
+        // 不能固定回 1.5，否则 Windows 10/11(1.13) 会忽略并不断重发 Server Announce。
+        int replyMajor = Math.min(1, major);
+        int replyMinor = Math.min(0x000D, minor);
+        if (replyMinor < 0) replyMinor = 5;
+
         Stream r = core(PAKID_CLIENTID_CONFIRM);
-        r.w16(1);
-        r.w16(5);
+        r.w16(replyMajor);
+        r.w16(replyMinor);
         r.w32(clientId);
         send(r);
 
@@ -338,7 +342,7 @@ public final class RdpDr {
             s.w32(d.id);
             byte[] pref = new byte[8];
             byte[] nb = d.name.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
-            System.arraycopy(nb, 0, pref, 0, Math.min(7, nb.length));
+            System.arraycopy(nb, 0, pref, 0, Math.min(8, nb.length));
             s.writeBytes(pref);
             byte[] data = (d.name + "\0").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
             s.w32(data.length);

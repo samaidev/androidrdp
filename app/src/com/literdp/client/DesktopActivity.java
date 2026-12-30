@@ -284,7 +284,7 @@ public class DesktopActivity extends Activity {
         cfg.disableMenuAnimations = con.disableMenuAnimations;
         cfg.disableTheming = con.disableTheming;
         cfg.enableFontSmoothing = con.enableFontSmoothing;
-        cfg.clientName = "LiteRDP-Android";
+        cfg.clientName = "androidRDP";
         if (Prefs.getUsbRedirect(this)) {
             java.util.List<UsbStorage.Drive> usb = UsbStorage.find(
                     android.os.Environment.getExternalStorageDirectory() == null ? null

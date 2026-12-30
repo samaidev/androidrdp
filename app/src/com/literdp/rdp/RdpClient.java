@@ -574,9 +574,12 @@ public final class RdpClient {
         // Windows 10/11 的 rdpdr.sys 需要同时协商并加入 rdpsnd 通道, 否则服务端会静默不发 Server Announce!
         int chanCount = wantDrive ? 3 : 1;
         String[] names = wantDrive ? new String[]{"cliprdr", "rdpdr", "rdpsnd"} : new String[]{"cliprdr"};
-        int chanOpt = ClipRdr.CHANNEL_OPTION_INITIALIZED | ClipRdr.CHANNEL_OPTION_ENCRYPT_RDP
-                | ClipRdr.CHANNEL_OPTION_COMPRESS_RDP | ClipRdr.CHANNEL_OPTION_SHOW_PROTOCOL;
-        int[] options = wantDrive ? new int[]{chanOpt, chanOpt, chanOpt} : new int[]{chanOpt};
+        int baseOpt = ClipRdr.CHANNEL_OPTION_INITIALIZED | ClipRdr.CHANNEL_OPTION_ENCRYPT_RDP
+                | ClipRdr.CHANNEL_OPTION_COMPRESS_RDP;
+        // cliprdr 需要 SHOW_PROTOCOL; rdpdr/rdpsnd 与 FreeRDP 一致不带该选项
+        int clipOpt = baseOpt | ClipRdr.CHANNEL_OPTION_SHOW_PROTOCOL;
+        int chanOpt = clipOpt;
+        int[] options = wantDrive ? new int[]{clipOpt, baseOpt, baseOpt} : new int[]{clipOpt};
         log("GCC 申请虚拟通道: " + java.util.Arrays.toString(names) + " opt=0x" + Integer.toHexString(chanOpt));
         byte[] gccBlocks = Gcc.writeClientDataBlocks(cfg.width, cfg.height, cfg.colorDepth,
                 cfg.clientName, selectedProtocol, chanCount, names, options);
@@ -1852,8 +1855,9 @@ public final class RdpClient {
         int off = 0;
         while (off < total) {
             int n = Math.min(chunk, total - off);
-            int flags = 0x00000010 // CHANNEL_FLAG_SHOW_PROTOCOL: 静态虚拟通道必须带, 否则服务端不交给 rdpclip/rdpdr 处理
-                    | (off == 0 ? 0x00000001 : 0) | (off + n == total ? 0x00000002 : 0);
+            int flags = (off == 0 ? 0x00000001 : 0) | (off + n == total ? 0x00000002 : 0);
+            // SHOW_PROTOCOL 只用于 cliprdr (与 FreeRDP 一致); rdpdr/rdpsnd 用普通静态通道头
+            if (channelId == cliprdrChannelId) flags |= 0x00000010;
             Stream s = new Stream(8 + n);
             s.w32(total);
             s.w32(flags);

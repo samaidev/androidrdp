@@ -51,7 +51,7 @@ public final class RdpClient {
     private final Config cfg;
     public final FrameBuffer fb;
     private final Cache cache = new Cache();
-    private final Orders orders;
+    public final Orders orders;
     private final InputEvents inputEvents = new InputEvents();
     // debug counters (read by DebugServer)
     public volatile long dbgInputMouse = 0;
@@ -226,6 +226,18 @@ public final class RdpClient {
     static void logW(String msg) {
         LogSink s = logSink;
         if (s != null) s.log("W", "[RDP] " + msg);
+    }
+
+    static String exBrief(Throwable e) {
+        StringBuilder sb = new StringBuilder(String.valueOf(e));
+        StackTraceElement[] st = e.getStackTrace();
+        if (st != null) {
+            for (int i = 0; i < st.length && i < 4; i++) {
+                sb.append(" @ ").append(st[i].getClassName()).append('.').append(st[i].getMethodName())
+                        .append(':').append(st[i].getLineNumber());
+            }
+        }
+        return sb.toString();
     }
 
     static void logE(String msg, Throwable t) {
@@ -967,7 +979,7 @@ public final class RdpClient {
                         try {
                             orders.parseOrders(u, false);
                         } catch (Exception e) {
-                            logW("orders 解析异常: " + e);
+                            logW("orders 解析异常: " + exBrief(e));
                         }
                         notifyFrame();
                         break;
@@ -1192,7 +1204,7 @@ public final class RdpClient {
                     }
                     orders.parseOrders(s);
                 } catch (Exception e) {
-                    logW("慢速 orders 解析异常: " + e);
+                    logW("慢速 orders 解析异常: " + exBrief(e));
                 }
                 notifyFrame();
                 break;

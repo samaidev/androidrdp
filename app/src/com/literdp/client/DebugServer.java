@@ -422,6 +422,9 @@ public final class DebugServer {
             sb.append("ioErrors: ").append(cc.dbgIoErrors.get()).append('\n');
             sb.append("dataPduTypes: ").append(cc.dbgDataPduTypes).append('\n');
             sb.append("fastpathCodes: ").append(cc.dbgFastpathCodes).append('\n');
+            sb.append("orders: primary=").append(cc.orders.dbgPrimaryOrders)
+                    .append(" cachedBitmaps=").append(cc.orders.dbgCachedBitmaps)
+                    .append(" memBlts=").append(cc.orders.dbgMemBlts).append('\n');
             sb.append("firstInputPdu: ").append(cc.dbgFirstInputPduHex).append('\n');
             sb.append("perf: ").append(cc.dbgPerf).append('\n');
             sb.append("latencyMs: ").append(cc.getLatencyMs()).append('\n');

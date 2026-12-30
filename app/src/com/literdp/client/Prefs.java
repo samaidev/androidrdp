@@ -72,14 +72,20 @@ public final class Prefs {
     /** 默认从 GitHub 仓库 update.json 检查更新 (tag 发布时由 CI 自动生成)。 */
     public static final String DEFAULT_UPDATE_URL =
             "https://raw.githubusercontent.com/samaidev/androidrdp/main/update.json";
-    private static final String OLD_DEFAULT_UPDATE_URL = "http://192.168.3.16:8090/update.json";
+    private static final String[] OLD_DEFAULT_UPDATE_URLS = {
+            "http://192.168.3.16:8090/update.json",
+            "http://192.168.3.16:8091/update.json"
+    };
 
     public static String getUpdateUrl(Context c) {
         String u = sp(c).getString("updateUrl", DEFAULT_UPDATE_URL);
         if (u == null) return "";
         u = u.trim();
         // 旧版本写入的局域网默认地址自动迁移到 GitHub 仓库
-        if (u.isEmpty() || OLD_DEFAULT_UPDATE_URL.equals(u)) return DEFAULT_UPDATE_URL;
+        if (u.isEmpty()) return DEFAULT_UPDATE_URL;
+        for (String old : OLD_DEFAULT_UPDATE_URLS) {
+            if (old.equals(u)) return DEFAULT_UPDATE_URL;
+        }
         return u;
     }
     public static void setUpdateUrl(Context c, String v) { sp(c).edit().putString("updateUrl", v == null ? "" : v.trim()).apply(); }

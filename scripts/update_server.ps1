@@ -1,8 +1,8 @@
 # LiteRDP 本机更新服务
 # 用法:
-#   powershell -ExecutionPolicy Bypass -File scripts\update_server.ps1 [-Port 8090] [-Notes "更新说明"] [-Apk path\to\LiteRDP.apk] [-Stop]
+#   powershell -ExecutionPolicy Bypass -File scripts\update_server.ps1 [-Port 8090] [-Notes "更新说明"] [-Apk path\to\androidRDP.apk] [-Stop]
 # 作用:
-#   1. 读取 LiteRDP.apk 与 AndroidManifest 里的 versionCode / versionName
+#   1. 读取 androidRDP.apk 与 AndroidManifest 里的 versionCode / versionName
 #   2. 生成 update.json (versionCode/versionName/url/size/sha256/notes)
 #   3. 在指定端口启动一个只共享该 APK 的 HTTP 服务 (默认 8090)
 # 电视端 App 启动时会访问 http://<本机IP>:<端口>/update.json, 有新版本就弹窗提示下载安装。
@@ -38,7 +38,7 @@ if ($Stop) {
     exit 0
 }
 
-if (-not $Apk) { $Apk = Join-Path $projectDir 'LiteRDP.apk' }
+if (-not $Apk) { $Apk = Join-Path $projectDir 'androidRDP.apk' }
 if (-not (Test-Path -LiteralPath $Apk)) { throw "APK not found: $Apk" }
 
 # 1. 读取版本号
@@ -52,7 +52,7 @@ if ($versionCode -le 0) { throw "cannot read versionCode from $manifest" }
 
 # 2. 生成更新目录
 New-Item -ItemType Directory -Path $shareDir -Force | Out-Null
-$dstApk = Join-Path $shareDir 'LiteRDP.apk'
+$dstApk = Join-Path $shareDir 'androidRDP.apk'
 Copy-Item -LiteralPath $Apk -Destination $dstApk -Force
 $fi = Get-Item -LiteralPath $dstApk
 $sha = (Get-FileHash -LiteralPath $dstApk -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -60,7 +60,7 @@ $sha = (Get-FileHash -LiteralPath $dstApk -Algorithm SHA256).Hash.ToLowerInvaria
 $meta = [ordered]@{
     versionCode = $versionCode
     versionName = $versionName
-    url         = 'LiteRDP.apk'
+    url         = 'androidRDP.apk'
     size        = $fi.Length
     sha256      = $sha
     notes       = $Notes

@@ -194,13 +194,17 @@ public final class RdpClient {
     private int ioChannelId = Mcs.MCS_GLOBAL_CHANNEL_ID;
     private int cliprdrChannelId = -1;
     private int rdpdrChannelId = -1;
+    private int rdpsndChannelId = -1;
+    private int dbgRdpsndRx;
     private RdpDr rdpDr;
-    /** rdpdr 通道分片重组缓冲 (CHANNEL_PDU_HEADER 分包时使用)。 */
+    /** rdpdr / cliprdr 通道分片重组缓冲 (CHANNEL_PDU_HEADER 分包时使用)。 */
     private final java.io.ByteArrayOutputStream rdpdrIn = new java.io.ByteArrayOutputStream();
+    private final java.io.ByteArrayOutputStream cliprdrIn = new java.io.ByteArrayOutputStream();
     private volatile boolean sessionActive;
     private int bitmapUpdates;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile boolean clipboardEnabled;
+    private volatile boolean clipLongNames;
     private String remoteClipboardText = "";
 
     public RdpClient(Config cfg, RdpListener listener) {
@@ -567,11 +571,13 @@ public final class RdpClient {
     private void doMcs(int selectedProtocol) throws IOException {
         setState(STATE_MCS, "MCS/GCC 建立中");
         boolean wantDrive = cfg.drivePaths != null && cfg.drivePaths.length > 0;
-        int chanCount = wantDrive ? 2 : 1;
-        String[] names = wantDrive ? new String[]{"cliprdr", "rdpdr"} : new String[]{"cliprdr"};
-        int clipOpt = ClipRdr.CHANNEL_OPTION_INITIALIZED | ClipRdr.CHANNEL_OPTION_ENCRYPT_RDP
-                | ClipRdr.CHANNEL_OPTION_COMPRESS_RDP;
-        int[] options = wantDrive ? new int[]{clipOpt, clipOpt} : new int[]{clipOpt};
+        // Windows 10/11 的 rdpdr.sys 需要同时协商并加入 rdpsnd 通道, 否则服务端会静默不发 Server Announce!
+        int chanCount = wantDrive ? 3 : 1;
+        String[] names = wantDrive ? new String[]{"cliprdr", "rdpdr", "rdpsnd"} : new String[]{"cliprdr"};
+        int chanOpt = ClipRdr.CHANNEL_OPTION_INITIALIZED | ClipRdr.CHANNEL_OPTION_ENCRYPT_RDP
+                | ClipRdr.CHANNEL_OPTION_COMPRESS_RDP | ClipRdr.CHANNEL_OPTION_SHOW_PROTOCOL;
+        int[] options = wantDrive ? new int[]{chanOpt, chanOpt, chanOpt} : new int[]{chanOpt};
+        log("GCC 申请虚拟通道: " + java.util.Arrays.toString(names) + " opt=0x" + Integer.toHexString(chanOpt));
         byte[] gccBlocks = Gcc.writeClientDataBlocks(cfg.width, cfg.height, cfg.colorDepth,
                 cfg.clientName, selectedProtocol, chanCount, names, options);
         byte[] gccReq = Gcc.writeConferenceCreateRequest(gccBlocks);
@@ -633,6 +639,8 @@ public final class RdpClient {
                 ? sg.channelIds[0] : Mcs.MCS_GLOBAL_CHANNEL_ID + 1;
         rdpdrChannelId = (wantDrive && sg.channelIds != null && sg.channelIds.length > 1)
                 ? sg.channelIds[1] : -1;
+        rdpsndChannelId = (wantDrive && sg.channelIds != null && sg.channelIds.length > 2)
+                ? sg.channelIds[2] : -1;
         if (wantDrive && rdpdrChannelId <= 0) {
             logW("服务器未分配 rdpdr 通道, 本次会话不启用磁盘重定向");
         }
@@ -646,9 +654,14 @@ public final class RdpClient {
             if (!rdpDr.hasDevices()) rdpDr = null;
             log("RDPDR 初始化: " + (rdpDr != null ? "磁盘 " + rdpDr.describe() : "无可用磁盘"));
         }
-        int[] channels = rdpdrChannelId > 0
-                ? new int[]{userId, ioChannelId, cliprdrChannelId, rdpdrChannelId}
-                : new int[]{userId, ioChannelId, cliprdrChannelId};
+        int[] channels;
+        if (rdpdrChannelId > 0 && rdpsndChannelId > 0) {
+            channels = new int[]{userId, ioChannelId, cliprdrChannelId, rdpdrChannelId, rdpsndChannelId};
+        } else if (rdpdrChannelId > 0) {
+            channels = new int[]{userId, ioChannelId, cliprdrChannelId, rdpdrChannelId};
+        } else {
+            channels = new int[]{userId, ioChannelId, cliprdrChannelId};
+        }
         for (int ch : channels) {
             transport.write(Mcs.buildChannelJoinRequest(userId, ch));
             byte[] cjcf = readMcsPacket();
@@ -656,7 +669,8 @@ public final class RdpClient {
             log("Join " + ch + " -> result=" + r[0] + " initiator=" + r[1] + " cid=" + r[2]);
         }
         log("MCS 完成: userId=" + userId + " 通道加入成功 (io=" + ioChannelId
-                + ", cliprdr=" + cliprdrChannelId + ", rdpdr=" + rdpdrChannelId + ")");
+                + ", cliprdr=" + cliprdrChannelId + ", rdpdr=" + rdpdrChannelId
+                + ", rdpsnd=" + rdpsndChannelId + ")");
 
         // 标准 RDP 安全: 发送 Client Random (RSA 加密, SEC_EXCHANGE_PKT)
         if (standardSecurity && sec != null && sec.encryptionMethod != 0) {
@@ -786,6 +800,13 @@ public final class RdpClient {
             }
             if (channelId == rdpdrChannelId && rdpdrChannelId > 0) {
                 handleRdpdrChannel(s);
+                continue;
+            }
+            if (channelId == rdpsndChannelId && rdpsndChannelId > 0) {
+                if (dbgRdpsndRx < 3) {
+                    dbgRdpsndRx++;
+                    log("RDPSND 通道收到 " + s.remaining() + "B (忽略音频)");
+                }
                 continue;
             }
             if (channelId < 0) {
@@ -1746,28 +1767,37 @@ public final class RdpClient {
     }
 
     private void sendOnIoChannel(byte[] data, int secFlags) {
+        sendOnChannel(ioChannelId, data, secFlags);
+    }
+
+    /**
+     * 通过指定 MCS 通道发送数据。
+     * 标准 RDP 安全(非 TLS/NLA)下，慢速 IO 与所有静态虚拟通道(cliprdr/rdpdr 等)的载荷
+     * 都必须带 TS_SECURITY_HEADER(SEC_ENCRYPT + MAC + RC4)，否则服务端会直接丢弃，
+     * 表现为通道握手无响应。TLS/NLA 下则直接明文放入 MCS。
+     */
+    private void sendOnChannel(int channelId, byte[] data, int secFlags) {
         try {
             boolean std = standardSecurity && sec != null && sec.encryptionMethod != 0;
+            byte[] out;
             if (std) {
-                // 标准 RDP 安全: security header + RC4 加密
-                Stream s = new Stream(data.length + 16);
-                boolean encrypt = (secFlags & RdpSec.SEC_ENCRYPT) != 0;
-                s.w16(secFlags);
-                s.w16(0);
-                if (encrypt) {
-                    byte[] mac = sec.macSignature(sec.signKey(), data, 0, data.length);
-                    s.writeBytes(mac);
-                    byte[] enc = data.clone();
-                    sec.encrypt(enc, 0, enc.length);
-                    s.writeBytes(enc);
-                } else {
-                    s.writeBytes(data);
+                synchronized (sec) {
+                    Stream s = new Stream(data.length + 16);
+                    boolean encrypt = (secFlags & RdpSec.SEC_ENCRYPT) != 0;
+                    s.w16(secFlags);
+                    s.w16(0);
+                    if (encrypt) {
+                        byte[] mac = sec.macSignature(sec.signKey(), data, 0, data.length);
+                        s.writeBytes(mac);
+                        byte[] enc = data.clone();
+                        sec.encrypt(enc, 0, enc.length);
+                        s.writeBytes(enc);
+                    } else {
+                        s.writeBytes(data);
+                    }
+                    out = s.trim();
                 }
-                sendMcsData(s.trim());
             } else {
-                // TLS/NLA (增强安全): 普通慢速 PDU 无 security header;
-                // 仅 Client Info PDU 特例携带 4 字节基本头 (SEC_INFO_PKT)。
-                byte[] out;
                 if ((secFlags & RdpSec.SEC_INFO_PKT) != 0) {
                     Stream s = new Stream(data.length + 8);
                     s.w16(secFlags & ~RdpSec.SEC_ENCRYPT);
@@ -1777,17 +1807,16 @@ public final class RdpClient {
                 } else {
                     out = data;
                 }
-                if (Boolean.getBoolean("rdp.dump")) {
-                    StringBuilder hx = new StringBuilder();
-                    for (int i = 0; i < out.length; i++) hx.append(String.format("%02x", out[i] & 0xFF));
-                    log("发送 io PDU " + out.length + "B: " + hx);
-                }
-                sendMcsData(out);
-                if (Boolean.getBoolean("rdp.dump")) log("io PDU 已发送");
             }
+            if (Boolean.getBoolean("rdp.dump")) {
+                StringBuilder hx = new StringBuilder();
+                for (int i = 0; i < out.length; i++) hx.append(String.format("%02x", out[i] & 0xFF));
+                log("发送通道 cid=" + channelId + " io PDU " + out.length + "B: " + hx);
+            }
+            outQueue.offer(Mcs.buildSendDataRequest(userId, channelId, out, 0, out.length));
         } catch (Exception e) {
             long n = dbgIoErrors.incrementAndGet();
-            if (n <= 10 || (n % 100) == 0) logE("sendOnIoChannel 异常 #" + n, e);
+            if (n <= 10 || (n % 100) == 0) logE("sendOnChannel 异常 #" + n, e);
         }
     }
 
@@ -1800,21 +1829,31 @@ public final class RdpClient {
     }
 
     public void sendChannelData(int channelId, byte[] data) {
-        try {
-            outQueue.offer(Mcs.buildSendDataRequest(userId, channelId, data, 0, data.length));
-        } catch (Exception ignored) {
-        }
+        // 必须与 IO 通道一样经过标准 RDP 安全(加密+安全头)封装，否则服务端丢弃虚拟通道数据
+        sendOnChannel(channelId, data, RdpSec.SEC_ENCRYPT);
     }
 
     /** 发送静态虚拟通道数据: 加 CHANNEL_PDU_HEADER(totalLength, flags) 并按 1600 字节分片。 */
     private void sendChannelPacket(int channelId, byte[] data) {
         if (data == null) return;
+        if (channelId == cliprdrChannelId) {
+            dbgCliprdrTx++;
+            if (dbgCliprdrTx <= 30) {
+                log("剪贴板通道发送 " + data.length + "B (cid=" + channelId + "): " + hexHead(data, 0, data.length));
+            }
+        } else if (channelId == rdpdrChannelId && rdpdrChannelId > 0) {
+            dbgRdpdrTx++;
+            if (dbgRdpdrTx <= 30) {
+                log("RDPDR 通道发送 " + data.length + "B (cid=" + channelId + "): " + hexHead(data, 0, data.length));
+            }
+        }
         final int chunk = 1600;
         int total = data.length;
         int off = 0;
         while (off < total) {
             int n = Math.min(chunk, total - off);
-            int flags = (off == 0 ? 0x00000001 : 0) | (off + n == total ? 0x00000002 : 0);
+            int flags = 0x00000010 // CHANNEL_FLAG_SHOW_PROTOCOL: 静态虚拟通道必须带, 否则服务端不交给 rdpclip/rdpdr 处理
+                    | (off == 0 ? 0x00000001 : 0) | (off + n == total ? 0x00000002 : 0);
             Stream s = new Stream(8 + n);
             s.w32(total);
             s.w32(flags);
@@ -1824,9 +1863,15 @@ public final class RdpClient {
         }
     }
 
-    private int dbgRdpdrRx;
-    private int dbgCliprdrRx;
+    public volatile int dbgRdpdrRx;
+    public volatile int dbgRdpdrTx;
+    public volatile int dbgCliprdrRx;
+    public volatile int dbgCliprdrTx;
     private int dbgUnknownChanRx;
+
+    public boolean isClipboardEnabled() { return clipboardEnabled; }
+    public boolean isClipLongNames() { return clipLongNames; }
+    public int getRdpdrChannelId() { return rdpdrChannelId; }
 
     private static String hexHead(byte[] b, int off, int n) {
         StringBuilder hx = new StringBuilder();
@@ -1841,11 +1886,27 @@ public final class RdpClient {
         if (len <= 0) return;
         byte[] b = new byte[len];
         System.arraycopy(s.data, s.pos, b, 0, len);
-        if (dbgRdpdrRx < 8) {
+        if (dbgRdpdrRx <= 12) {
             dbgRdpdrRx++;
             log("RDPDR 通道收到 " + len + "B: " + hexHead(b, 0, len));
         }
-        // 有的服务端直接发裸 RDPDR 包(无分片头): 以组件号判断
+        // 优先按标准 CHANNEL_PDU_HEADER(totalLength, flags) 判断并重组分片
+        if (len >= 8) {
+            int total = Stream.u32(b, 0);
+            int flags = Stream.u32(b, 4);
+            boolean looksFramed = total >= 4 && total <= 4 * 1024 * 1024 && (flags & 0x03) != 0;
+            if (looksFramed) {
+                if ((flags & 0x00000001) != 0) rdpdrIn.reset();
+                rdpdrIn.write(b, 8, len - 8);
+                if ((flags & 0x00000002) != 0) {
+                    byte[] full = rdpdrIn.toByteArray();
+                    rdpdrIn.reset();
+                    dispatchRdpdr(full);
+                }
+                return;
+            }
+        }
+        // 少数服务端可能发裸 RDPDR 包(无分片头)
         if (len >= 4) {
             int comp = Stream.u16(b, 0);
             if (comp == 0x4472 || comp == 0x5052) {
@@ -1853,19 +1914,7 @@ public final class RdpClient {
                 return;
             }
         }
-        if (len < 8) return;
-        int total = Stream.u32(b, 0);
-        int flags = Stream.u32(b, 4);
-        if (total < 0 || total > 4 * 1024 * 1024) {
-            logW("RDPDR 通道头异常 total=" + total + " flags=" + flags + " len=" + len);
-            return;
-        }
-        rdpdrIn.write(b, 8, len - 8);
-        if ((flags & 0x00000002) != 0) {
-            byte[] full = rdpdrIn.toByteArray();
-            rdpdrIn.reset();
-            dispatchRdpdr(full);
-        }
+        logW("RDPDR 通道头异常 len=" + len + " head=" + hexHead(b, 0, len));
     }
 
     private void dispatchRdpdr(byte[] packet) {
@@ -1889,103 +1938,139 @@ public final class RdpClient {
     public void sendLocalClipboardList() {
         if (!isClipboardReady()) return;
         try {
-            sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatList(false));
-            log("剪贴板: 已通知远程本机剪贴板有新文本");
+            sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatList(clipLongNames));
+            log("剪贴板: 已通知远程本机剪贴板有新文本 (longNames=" + clipLongNames + ")");
         } catch (Throwable ignored) {
         }
     }
 
-    /**
-     * 计算剪贴板数据正文起点: 服务端静态通道数据带 8 字节 CHANNEL_PDU_HEADER,
-     * 少数实现不带; 用 msgType 范围 (1..7) 自动判断。返回 {offset, length}。
-     */
-    private static int[] cliprdrBody(byte[] data, int off, int len) {
-        if (len >= 16) {
-            int t = Stream.u32(data, off);
-            int fl = Stream.u32(data, off + 4);
-            int mt = Stream.u16(data, off + 8);
-            if (t >= 8 && t <= 4 * 1024 * 1024 && (fl & 0x03) != 0 && mt >= 1 && mt <= 7) {
-                return new int[]{off + 8, len - 8};
-            }
+    /** 调试辅助: 向 cliprdr 通道发送原始 PDU。 */
+    public void sendCliprdrRaw(byte[] pdu) {
+        if (cliprdrChannelId > 0 && pdu != null) {
+            sendChannelPacket(cliprdrChannelId, pdu);
         }
-        return new int[]{off, len};
     }
 
     private void handleCliprdr(Stream s) {
         try {
-            int[] bl = cliprdrBody(s.data, s.pos, s.remaining());
-            if (dbgCliprdrRx < 6) {
-                dbgCliprdrRx++;
-                log("剪贴板通道收到 " + s.remaining() + "B: " + hexHead(s.data, s.pos, s.remaining())
-                        + " body=" + bl[1]);
+            int len = s.remaining();
+            if (len <= 0) return;
+            dbgCliprdrRx++;
+            if (dbgCliprdrRx <= 30) {
+                log("剪贴板通道收到 " + len + "B: " + hexHead(s.data, s.pos, len));
             }
-            int[] h = ClipRdr.parseHeader(s.data, bl[0], bl[1]);
-            if (h == null) return;
-            int msgType = h[0];
-            int flags = h[1];
-            int dataLen = Math.max(0, Math.min(h[2], bl[1] - 8));
-            int dataPos = h[3];
-            switch (msgType) {
-                case ClipRdr.CB_MONITOR_READY:
-                    // 只表示通道就绪; 不在这里主动发格式列表, 免得一连上就把电视剪贴板内容覆盖到电脑上
-                    clipboardEnabled = true;
-                    log("剪贴板通道就绪");
-                    break;
-                case ClipRdr.CB_FORMAT_LIST: {
-                    // 远程剪贴板内容变了: 解析短格式名列表 (uint32 格式号, 0 结尾), 看有没有 Unicode 文本
-                    boolean hasText = false;
-                    int p = dataPos;
-                    int end = dataPos + dataLen;
-                    while (p + 4 <= end) {
-                        int formatId = Stream.u32(s.data, p);
-                        if (formatId == 0) break;
-                        if (formatId == ClipRdr.CF_UNICODETEXT) hasText = true;
-                        p += 4;
-                    }
-                    sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatListResponse());
-                    if (hasText) {
-                        // 自动向远程要文本 → DATA_RESPONSE 里会回调 onClipboardText 写入电视剪贴板
-                        sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataRequest(ClipRdr.CF_UNICODETEXT));
-                    }
-                    break;
+            byte[] payload;
+            if (len >= 8) {
+                int total = Stream.u32(s.data, s.pos);
+                int flags = Stream.u32(s.data, s.pos + 4);
+                boolean looksFramed = total >= 8 && total <= 4 * 1024 * 1024 && (flags & 0x03) != 0;
+                if (looksFramed) {
+                    if ((flags & 0x00000001) != 0) cliprdrIn.reset();
+                    cliprdrIn.write(s.data, s.pos + 8, len - 8);
+                    if ((flags & 0x00000002) == 0) return; // 等待后续分片
+                    payload = cliprdrIn.toByteArray();
+                    cliprdrIn.reset();
+                } else {
+                    payload = new byte[len];
+                    System.arraycopy(s.data, s.pos, payload, 0, len);
                 }
-                case ClipRdr.CB_FORMAT_DATA_REQUEST: {
-                    if (dataPos + 4 <= s.length) {
-                        int formatId = Stream.u32(s.data, dataPos);
-                        if (formatId == ClipRdr.CF_UNICODETEXT) {
-                            byte[] text = listener.onRequestClipboardText();
-                            if (text == null || text.length <= 2) {
-                                sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataFail());
-                            } else {
-                                sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataResponse(text));
-                                log("剪贴板: 已发送本机文本给远程 (" + (text.length - 2) / 2 + " 字)");
-                            }
-                        } else {
+            } else {
+                payload = new byte[len];
+                System.arraycopy(s.data, s.pos, payload, 0, len);
+            }
+            handleCliprdrPdu(payload);
+        } catch (Exception e) {
+            logW("剪贴板通道处理异常: " + e);
+        }
+    }
+
+    private void handleCliprdrPdu(byte[] payload) {
+        int[] h = ClipRdr.parseHeader(payload, 0, payload.length);
+        if (h == null) return;
+        int msgType = h[0];
+        int flags = h[1];
+        int dataLen = Math.max(0, Math.min(h[2], payload.length - 8));
+        int dataPos = h[3];
+        switch (msgType) {
+            case ClipRdr.CB_CLIP_CAPS: {
+                int serverFlags = ClipRdr.parseServerClipCapsFlags(payload, dataPos, dataLen);
+                if (serverFlags >= 0) {
+                    clipLongNames = (serverFlags & ClipRdr.CB_USE_LONG_FORMAT_NAMES) != 0;
+                    log("剪贴板: 收到服务端能力 flags=0x" + Integer.toHexString(serverFlags)
+                            + " longNames=" + clipLongNames);
+                }
+                break;
+            }
+            case ClipRdr.CB_MONITOR_READY: {
+                clipboardEnabled = true;
+                // MS-RDPECLIP 初始化顺序: 收到 CB_MONITOR_READY 后必须回 CB_CLIP_CAPS + CB_FORMAT_LIST,
+                // 否则 Windows 服务端不会完成剪贴板初始化, 之后在电脑上复制也不会通知电视。
+                sendChannelPacket(cliprdrChannelId, ClipRdr.buildClipCaps(clipLongNames));
+                byte[] existing = listener.onRequestClipboardText();
+                if (existing != null && existing.length > 2) {
+                    sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatList(clipLongNames));
+                    log("剪贴板通道就绪: 已回能力与本机现有文本列表 (longNames=" + clipLongNames + ")");
+                } else {
+                    sendChannelPacket(cliprdrChannelId, ClipRdr.buildEmptyFormatList());
+                    log("剪贴板通道就绪: 已回能力与空格式列表 (longNames=" + clipLongNames + ")");
+                }
+                break;
+            }
+            case ClipRdr.CB_FORMAT_LIST: {
+                boolean hasText = ClipRdr.parseFormatListHasUnicodeText(payload, dataPos, dataLen, clipLongNames);
+                if (!hasText) {
+                    // 兜底: 若服务端未按协商格式发, 尝试另一种格式解析
+                    hasText = ClipRdr.parseFormatListHasUnicodeText(payload, dataPos, dataLen, !clipLongNames);
+                }
+                sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatListResponse());
+                if (hasText) {
+                    sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataRequest(ClipRdr.CF_UNICODETEXT));
+                    log("剪贴板: 远程有新文本, 已请求内容");
+                }
+                break;
+            }
+            case ClipRdr.CB_FORMAT_LIST_RESPONSE: {
+                log("剪贴板: 收到服务端 FORMAT_LIST_RESPONSE flags=0x" + Integer.toHexString(flags));
+                break;
+            }
+            case ClipRdr.CB_FORMAT_DATA_REQUEST: {
+                if (dataLen >= 4) {
+                    int formatId = Stream.u32(payload, dataPos);
+                    if (formatId == ClipRdr.CF_UNICODETEXT) {
+                        byte[] text = listener.onRequestClipboardText();
+                        if (text == null || text.length <= 2) {
                             sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataFail());
+                        } else {
+                            sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataResponse(text));
+                            log("剪贴板: 已发送本机文本给远程 (" + (text.length - 2) / 2 + " 字)");
                         }
+                    } else {
+                        sendChannelPacket(cliprdrChannelId, ClipRdr.buildFormatDataFail());
                     }
-                    break;
                 }
-                case ClipRdr.CB_FORMAT_DATA_RESPONSE: {
-                    if ((flags & ClipRdr.CB_RESPONSE_OK) == 0) break;
-                    if (dataLen > 1) {
-                        int chars = dataLen / 2;
-                        StringBuilder sb = new StringBuilder(chars);
-                        for (int i = 0; i < chars; i++) {
-                            int c = Stream.u16(s.data, dataPos + i * 2);
-                            if (c == 0) break;
-                            sb.append((char) c);
-                        }
-                        remoteClipboardText = sb.toString();
-                        log("剪贴板: 收到远程文本 " + remoteClipboardText.length() + " 字");
-                        listener.onClipboardText(remoteClipboardText);
-                    }
-                    break;
-                }
-                default:
-                    break;
+                break;
             }
-        } catch (Exception ignored) {
+            case ClipRdr.CB_FORMAT_DATA_RESPONSE: {
+                if ((flags & ClipRdr.CB_RESPONSE_OK) == 0) {
+                    logW("剪贴板: 远程返回 FAIL");
+                    break;
+                }
+                if (dataLen > 1) {
+                    int chars = dataLen / 2;
+                    StringBuilder sb = new StringBuilder(chars);
+                    for (int i = 0; i < chars; i++) {
+                        int c = Stream.u16(payload, dataPos + i * 2);
+                        if (c == 0) break;
+                        sb.append((char) c);
+                    }
+                    remoteClipboardText = sb.toString();
+                    log("剪贴板: 收到远程文本 " + remoteClipboardText.length() + " 字");
+                    listener.onClipboardText(remoteClipboardText);
+                }
+                break;
+            }
+            default:
+                break;
         }
     }
 
@@ -2017,6 +2102,11 @@ public final class RdpClient {
                     handleCliprdr(s);
                 } else if (channelId == rdpdrChannelId && rdpdrChannelId > 0) {
                     handleRdpdrChannel(s);
+                } else if (channelId == rdpsndChannelId && rdpsndChannelId > 0) {
+                    if (dbgRdpsndRx < 3) {
+                        dbgRdpsndRx++;
+                        log("RDPSND 通道收到 " + s.remaining() + "B (忽略音频)");
+                    }
                 } else if (channelId == ioChannelId) {
                     Pdu p = parseIoPdu(s);
                     if (p != null) {

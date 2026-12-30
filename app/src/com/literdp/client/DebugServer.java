@@ -392,6 +392,7 @@ public final class DebugServer {
         if ("/usb".equals(path)) return usbInfo();
         if ("/orders".equals(path)) return ordersDiag();
         if ("/raworders".equals(path)) return rawOrders(p);
+        if ("/clip".equals(path)) return clipDiag(p);
         return "ERROR: 未知路径 " + path + "\n\n" + helpText();
     }
 
@@ -515,6 +516,15 @@ public final class DebugServer {
                     .append((cc.dbgLastOrdersParseNs / 100000) / 10.0).append('\n');
             sb.append("perf: ").append(cc.dbgPerf).append('\n');
             sb.append("latencyMs: ").append(cc.getLatencyMs()).append('\n');
+            sb.append("sessions: ").append(SessionHolder.count()).append('\n');
+            sb.append("cliprdr: cid=").append(cc.getCliprdrChannelId())
+                    .append(" ready=").append(cc.isClipboardEnabled())
+                    .append(" longNames=").append(cc.isClipLongNames())
+                    .append(" rx=").append(cc.dbgCliprdrRx)
+                    .append(" tx=").append(cc.dbgCliprdrTx).append('\n');
+            sb.append("rdpdr: cid=").append(cc.getRdpdrChannelId())
+                    .append(" rx=").append(cc.dbgRdpdrRx)
+                    .append(" tx=").append(cc.dbgRdpdrTx).append('\n');
         }
         if (lastEventAt > 0) {
             sb.append("lastEventAt: ").append(new java.util.Date(lastEventAt)).append('\n');
@@ -658,6 +668,40 @@ public final class DebugServer {
     private static String updateInfo() {
         if (appCtx == null) return "ERROR: 应用上下文不可用";
         return Updater.checkSyncText(appCtx);
+    }
+
+    private static String clipDiag(Map<String, String> p) {
+        com.literdp.rdp.RdpClient cc = currentClient;
+        if (cc == null) return "ERROR: 当前无会话\n";
+        String mode = param(p, "mode", "info");
+        if ("caps_long".equals(mode)) {
+            cc.sendCliprdrRaw(com.literdp.rdp.ClipRdr.buildClipCaps(true));
+            return "OK: sent CB_CLIP_CAPS(long)\n";
+        }
+        if ("caps_short".equals(mode)) {
+            cc.sendCliprdrRaw(com.literdp.rdp.ClipRdr.buildClipCaps(false));
+            return "OK: sent CB_CLIP_CAPS(short)\n";
+        }
+        if ("empty".equals(mode)) {
+            cc.sendCliprdrRaw(com.literdp.rdp.ClipRdr.buildEmptyFormatList());
+            return "OK: sent empty CB_FORMAT_LIST\n";
+        }
+        if ("text_long".equals(mode)) {
+            cc.sendCliprdrRaw(com.literdp.rdp.ClipRdr.buildFormatList(true));
+            return "OK: sent text CB_FORMAT_LIST(long)\n";
+        }
+        if ("text_short".equals(mode)) {
+            cc.sendCliprdrRaw(com.literdp.rdp.ClipRdr.buildFormatList(false));
+            return "OK: sent text CB_FORMAT_LIST(short)\n";
+        }
+        if ("temp".equals(mode)) {
+            cc.sendCliprdrRaw(com.literdp.rdp.ClipRdr.buildTempDirectory("C:\\Windows\\Temp"));
+            return "OK: sent CB_TEMP_DIRECTORY\n";
+        }
+        return "cid=" + cc.getCliprdrChannelId() + " ready=" + cc.isClipboardEnabled()
+                + " longNames=" + cc.isClipLongNames()
+                + " rx=" + cc.dbgCliprdrRx + " tx=" + cc.dbgCliprdrTx
+                + " localClip=" + (SessionHolder.readLocalClipboardText(appCtx)) + "\n";
     }
 
     private static String ordersDiag() {

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.literdp.client"
-    android:versionCode="38"
-    android:versionName="1.3.7">
+    android:versionCode="43"
+    android:versionName="1.3.12">
 
     <uses-sdk android:minSdkVersion="14" android:targetSdkVersion="33" />
 
@@ -54,5 +54,10 @@
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|uiMode|screenLayout"
             android:label="@string/session_title"
             android:launchMode="singleTop" />
+        <activity
+            android:name=".SessionSwitchActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:noHistory="true"
+            android:excludeFromRecents="true" />
     </application>
 </manifest>

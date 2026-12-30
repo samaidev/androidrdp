@@ -85,10 +85,26 @@ public final class UsbStorage {
             }
         }
 
+        // 过滤掉只是其它真实挂载点父目录的空壳目录 (例如同时扫到 /mnt/sda 和 /mnt/sda/sda1 时只保留 /mnt/sda/sda1)
+        List<Drive> filtered = new ArrayList<Drive>();
+        for (int i = 0; i < out.size(); i++) {
+            Drive a = out.get(i);
+            boolean isParentOfAnother = false;
+            for (int j = 0; j < out.size(); j++) {
+                if (i == j) continue;
+                Drive b = out.get(j);
+                if (b.path.startsWith(a.path + "/")) {
+                    isParentOfAnother = true;
+                    break;
+                }
+            }
+            if (!isParentOfAnother) filtered.add(a);
+        }
+
         // 命名: 第一个叫 USB, 之后 USB2, USB3...
         List<Drive> named = new ArrayList<Drive>();
-        for (int i = 0; i < out.size(); i++) {
-            Drive d = out.get(i);
+        for (int i = 0; i < filtered.size(); i++) {
+            Drive d = filtered.get(i);
             String name = i == 0 ? "USB" : ("USB" + (i + 1));
             named.add(new Drive(d.path, name, d.fs));
         }

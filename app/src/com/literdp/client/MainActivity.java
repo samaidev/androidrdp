@@ -114,38 +114,40 @@ public class MainActivity extends Activity {
 
     private void connectTo(Store.Connection con) {
         DebugLog.d("点击连接: " + con.name + " -> " + con.host + ":" + con.port + " (id=" + con.id + ")");
-        // 这台电脑已在后台保持连接 → 直接返回会话, 不重新连接
-        DesktopActivity bg = SessionHolder.get();
-        if (bg != null && bg.connId == con.id) {
-            DebugLog.d("返回到后台保持中的会话 id=" + con.id);
-            bg.bringToFrontFromBackground();
-            return;
-        }
-        // 切换到别的电脑: 先关闭后台那个连接
-        if (bg != null) {
-            DebugLog.d("关闭后台会话 id=" + bg.connId + ", 切换到 id=" + con.id);
-            bg.closeFromList();
-        }
         if (con.host == null || con.host.trim().isEmpty()) {
             ToastHelper.show(this, R.string.err_no_host);
             return;
         }
-        store.touch(con);
+        // 不再关闭其它后台会话: 所有最小化的连接都会保持, 方便在多台电脑之间秒级切换
+        if (SessionHolder.isActive(con.id)) {
+            DebugLog.d("返回到后台保持中的会话 id=" + con.id);
+        } else {
+            store.touch(con);
+            DebugLog.d("启动新会话页 id=" + con.id + " (当前后台会话数=" + SessionHolder.count() + ")");
+        }
         Intent it = new Intent(this, DesktopActivity.class);
         it.putExtra("id", con.id);
-        DebugLog.d("启动会话页");
         startActivity(it);
     }
 
     private void showActions(final int position) {
         final Store.Connection con = connections.get(position);
-        new AlertDialog.Builder(this)
-                .setTitle(con.name)
-                .setItems(new CharSequence[]{
+        final boolean isActive = SessionHolder.isActive(con.id);
+        final CharSequence[] items = isActive
+                ? new CharSequence[]{
+                        getString(R.string.action_edit),
+                        getString(R.string.action_duplicate),
+                        "断开连接",
+                        getString(R.string.action_delete)
+                }
+                : new CharSequence[]{
                         getString(R.string.action_edit),
                         getString(R.string.action_duplicate),
                         getString(R.string.action_delete)
-                }, new DialogInterface.OnClickListener() {
+                };
+        new AlertDialog.Builder(this)
+                .setTitle(con.name)
+                .setItems(items, new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int which) {
                         if (which == 0) {
                             Intent it = new Intent(MainActivity.this, ConnectionEditor.class);
@@ -158,11 +160,15 @@ public class MainActivity extends Activity {
                             copy.id = -1;
                             store.save(copy);
                             reload();
+                        } else if (isActive && which == 2) {
+                            SessionHolder.close(con.id, "已断开");
+                            reload();
                         } else {
                             new AlertDialog.Builder(MainActivity.this)
                                     .setMessage(getString(R.string.confirm_delete, con.name))
                                     .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
                                         public void onClick(DialogInterface dd, int w) {
+                                            SessionHolder.close(con.id, "已删除");
                                             store.delete(con.id);
                                             reload();
                                         }

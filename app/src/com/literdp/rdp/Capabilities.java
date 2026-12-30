@@ -215,7 +215,7 @@ public final class Capabilities {
 
     private void putVirtualChannel(Stream s) {
         capHeader(s, CAPSTYPE_VIRTUALCHANNEL, 8);
-        s.w32(1); // flags: VCCAPS_COMPR_CS_8K
+        s.w32(0); // flags: VCCAPS_NO_COMPR (客户端不压缩静态虚拟通道数据)
     }
 
     private void putSound(Stream s) {

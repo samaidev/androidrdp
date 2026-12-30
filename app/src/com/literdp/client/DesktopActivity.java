@@ -22,12 +22,12 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.literdp.rdp.RdpClient;
-import com.literdp.rdp.RdpListener;
 
 /**
  * 远程会话界面: 全屏画布 + 悬浮工具条 + TV 遥控支持。
+ * 会话连接由 SessionHolder 托管, 最小化时只解绑 UI 不断开连接, 支持多台电脑同时保持连接快速切换。
  */
-public class DesktopActivity extends Activity implements RdpListener {
+public class DesktopActivity extends Activity {
     private Store store;
     private Store.Connection con;
     /** 当前会话对应的连接条目 id (列表页用来判断哪个连接在后台保持中)。 */
@@ -47,6 +47,9 @@ public class DesktopActivity extends Activity implements RdpListener {
     private AlertDialog progressDialog;
     private boolean ctrlLatch, altLatch, shiftLatch, winLatch;
     private Button btnCtrl, btnAlt, btnShift, btnWin, btnCursor, btnQuality;
+    /** 菜单末尾动态列出的其它已登录电脑切换按钮 */
+    private final java.util.ArrayList<Button> sessionSwitchButtons = new java.util.ArrayList<Button>();
+    private String sessionSwitchSig = "";
     private TextView latencyText;
     private String lastLatencyStr;
     // 剪贴板双向同步: 电视 ↔ 远程电脑
@@ -137,7 +140,10 @@ public class DesktopActivity extends Activity implements RdpListener {
                     logOverlayText.setText(tail(DebugLog.dump(), 6000));
                 }
                 // 延时指示灯在菜单面板里, 只有面板展开时才刷新(测速也只在展开时进行)
-                if (toolbarVisible) updateLatencyIndicator();
+                if (toolbarVisible) {
+                    updateLatencyIndicator();
+                    refreshSessionSwitchButtons();
+                }
             } catch (Throwable ignored) {
             }
             ui.postDelayed(this, 800);
@@ -218,17 +224,35 @@ public class DesktopActivity extends Activity implements RdpListener {
         DebugLog.d("工具条创建");
         setupToolbar();
         setupHandle();
-        showProgress(getString(R.string.connecting));
 
         DebugServer.setScreenSource(new DebugServer.ScreenSource() {
             public byte[] jpeg(int maxWidth) {
                 return captureScreenJpeg(maxWidth);
             }
         });
-        startConnection();
+        SessionHolder.init(this);
+        SessionHolder.Session existing = SessionHolder.get(connId);
+        if (existing != null && existing.client != null) {
+            // 复用后台保持中的会话, 秒级切回, 无需重新登录连接
+            DebugLog.d("复用后台会话 id=" + connId + " (" + existing.width + "x" + existing.height + ")");
+            client = existing.client;
+            desktopView.setFrameSize(existing.width, existing.height);
+            desktopView.setClient(client);
+            SessionHolder.attach(connId, this);
+            if (toolbarVisible) client.setLatencyProbeEnabled(true);
+            if (existing.active) {
+                onSessionFrameUpdated(0, 0, existing.width, existing.height);
+            } else {
+                showProgress(stateMessage(existing.state)
+                        + (existing.stateDetail == null || existing.stateDetail.isEmpty() ? "" : "\n" + existing.stateDetail));
+            }
+        } else {
+            showProgress(getString(R.string.connecting));
+            startConnection();
+        }
         ui.removeCallbacks(logTicker);
         ui.post(logTicker);
-        // 监听电视剪贴板变化: 电视上复制了文字自动同步到电脑
+        // 监听电视剪贴板变化: 电视上复制了文字自动同步到所有已连接电脑
         try {
             clipboardMgr = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (clipboardMgr != null) clipboardMgr.addPrimaryClipChangedListener(clipListener);
@@ -281,14 +305,13 @@ public class DesktopActivity extends Activity implements RdpListener {
             }
         }
 
-        client = new RdpClient(cfg, this);
+        SessionHolder.Session s = SessionHolder.createAndStart(this, con, cfg, q, this);
+        client = s.client;
         desktopView.setClient(client);
-        DebugServer.setCurrentClient(client);
         if (toolbarVisible) client.setLatencyProbeEnabled(true);
         DebugLog.d("发起连接 " + con.host + ":" + con.port + " 用户=" + con.username
                 + " 安全模式=" + con.securityMode + " " + rw + "x" + rh
                 + " " + con.colorDepth + "bpp 画质=" + Prefs.qualityName(q));
-        client.connect();
         DebugLog.d("连接线程已启动");
     }
 
@@ -298,14 +321,8 @@ public class DesktopActivity extends Activity implements RdpListener {
         Prefs.setQuality(this, q);
         ToastHelper.show(this, "画质: " + Prefs.qualityName(q) + "，正在重新连接…");
         reconnecting = true;
-        RdpClient old = client;
         client = null;
-        if (old != null) {
-            try {
-                old.disconnect("切换画质");
-            } catch (Throwable ignored) {
-            }
-        }
+        SessionHolder.close(connId, "切换画质");
         dismissProgressSilent();
         showProgress("正在按 [" + Prefs.qualityName(q) + "] 画质重新连接…");
         if (btnQuality != null) btnQuality.setText("画质:" + Prefs.qualityName(q));
@@ -532,6 +549,51 @@ public class DesktopActivity extends Activity implements RdpListener {
         return addToolButton(label, l);
     }
 
+    /**
+     * 刷新菜单末尾的"其它已登录电脑"按钮: 每个其它已登录会话一个按钮, 点击直接切换过去。
+     * 当前连接本身不列出; 没有其它已登录电脑时不添加任何按钮。
+     */
+    private void refreshSessionSwitchButtons() {
+        if (toolbar == null) return;
+        java.util.List<SessionHolder.Session> others = SessionHolder.listOtherActiveSessions(connId);
+        StringBuilder sig = new StringBuilder();
+        for (SessionHolder.Session s : others) {
+            String name = (s.con != null && s.con.name != null) ? s.con.name : "";
+            sig.append(s.connId).append(':').append(name).append(';');
+        }
+        String newSig = sig.toString();
+        if (newSig.equals(sessionSwitchSig)) return;
+        sessionSwitchSig = newSig;
+        for (Button b : sessionSwitchButtons) {
+            toolbar.removeView(b);
+        }
+        sessionSwitchButtons.clear();
+        for (final SessionHolder.Session s : others) {
+            String name = (s.con != null && s.con.name != null && !s.con.name.trim().isEmpty())
+                    ? s.con.name.trim() : ("电脑" + s.connId);
+            Button b = addToolButton("切到 " + name, new View.OnClickListener() {
+                public void onClick(View v) {
+                    switchToSession(s.connId);
+                }
+            });
+            sessionSwitchButtons.add(b);
+        }
+    }
+
+    /** 直接切换到另一台已经登录的电脑: 当前会话留在后台不断开, 打开目标电脑的会话页。 */
+    private void switchToSession(long targetId) {
+        if (targetId == connId) return;
+        DebugLog.d("菜单切换已登录电脑: " + connId + " -> " + targetId);
+        collapseToolbar();
+        SessionHolder.detach(connId, this);
+        client = null;
+        // DesktopActivity 是 singleTop, 先经过一个无界面中转页把自己 finish 掉, 确保新会话页是全新实例
+        Intent it = new Intent(this, SessionSwitchActivity.class);
+        it.putExtra("id", targetId);
+        startActivity(it);
+        finish();
+    }
+
     private void syncLatches() {
         desktopView.setLatches(ctrlLatch, altLatch, shiftLatch, winLatch);
         highlight(btnCtrl, ctrlLatch);
@@ -567,6 +629,7 @@ public class DesktopActivity extends Activity implements RdpListener {
         toolbarVisible = true;
         // 展开才测速: 立刻开始探测, 收起就停
         if (client != null) client.setLatencyProbeEnabled(true);
+        refreshSessionSwitchButtons();
         updateLatencyIndicator();
     }
 
@@ -665,10 +728,11 @@ public class DesktopActivity extends Activity implements RdpListener {
     }
 
     // ---------- 最小化 / 关闭 ----------
-    /** 最小化: 保持连接不断, 回到电脑列表页; 列表里点回本机或返回键即可回到会话。 */
+    /** 最小化: 仅解绑界面, 保持后台连接不断, 回到电脑列表页; 支持同时保持多台电脑连接。 */
     private void minimizeSession() {
         collapseToolbar();
-        SessionHolder.set(this);
+        SessionHolder.detach(connId, this);
+        client = null;
         try {
             Intent it = new Intent(this, MainActivity.class);
             it.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -676,81 +740,51 @@ public class DesktopActivity extends Activity implements RdpListener {
         } catch (Throwable t) {
             DebugLog.e("最小化失败", t);
         }
+        finish();
     }
 
-    /** 关闭: 彻底断开连接并回到列表页。 */
+    /** 关闭: 彻底断开当前这台电脑的连接并回到列表页 (不影响其它后台会话)。 */
     private void closeSession() {
-        SessionHolder.clear(this);
-        RdpClient c = client;
         client = null;
-        if (c != null) {
-            try {
-                c.disconnect("已关闭");
-            } catch (Throwable ignored) {
-            }
-        }
+        SessionHolder.close(connId, "已关闭");
         dismissProgressSilent();
         finish();
     }
 
-    /** 列表页点“返回”时, 把后台的会话页重新调到前台。 */
-    void bringToFrontFromBackground() {
-        try {
-            Intent it = new Intent(this, DesktopActivity.class);
-            it.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            startActivity(it);
-        } catch (Throwable t) {
-            DebugLog.e("返回会话页失败", t);
-        }
-    }
-
-    /** 列表页要连接到别的电脑时, 关掉这个后台会话。 */
-    void closeFromList() {
-        ui.post(new Runnable() {
-            public void run() {
-                if (!isFinishing()) closeSession();
-            }
-        });
-    }
-
     private String readLocalClipboardText() {
-        try {
-            ClipboardManager cm = clipboardMgr != null ? clipboardMgr
-                    : (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm == null) return null;
-            ClipData cd = cm.getPrimaryClip();
-            if (cd == null || cd.getItemCount() <= 0) return null;
-            CharSequence text = cd.getItemAt(0).coerceToText(this);
-            return text == null ? null : text.toString();
-        } catch (Throwable t) {
-            return null;
-        }
+        return SessionHolder.readLocalClipboardText(this);
     }
 
-    /** 电视剪贴板内容变了 (用户在电视上复制了文字): 自动通知远程电脑更新剪贴板。 */
+    /** 电视剪贴板内容变了 (用户在电视上复制了文字): 自动通知所有已连接电脑更新剪贴板。 */
     private void onLocalClipboardChanged() {
         try {
             String text = readLocalClipboardText();
             if (text == null || text.isEmpty()) return;
-            // 是刚从电脑同步过来的内容, 不要回传, 避免两边来回弹
-            if (text.equals(lastRemoteClipText)) return;
-            if (client != null && client.isClipboardReady()) {
-                client.sendLocalClipboardList();
-                DebugLog.d("剪贴板: 电视端复制了文字(" + text.length() + "字), 已同步给电脑");
-            }
+            syncTelevisionClipboardToSessions(text, "电视端复制了文字");
         } catch (Throwable t) {
             DebugLog.e("剪贴板同步失败", t);
         }
     }
 
-    /** 菜单“粘贴”按钮: 把电视剪贴板里的文字推给电脑, 电脑上直接 Ctrl+V 即可。 */
+    /** 把电视剪贴板的新文本写入全局共享剪贴板并推给所有电脑 (没变化就不广播，避免回环)。 */
+    private void syncTelevisionClipboardToSessions(String text, String source) {
+        if (text == null || text.isEmpty()) return;
+        // 是刚从电脑同步过来的内容 (已写入共享剪贴板), 不要回传, 避免两边来回弹
+        if (!SessionHolder.updateSharedClipboardFromLocal(text)) return;
+        SessionHolder.notifyAllSessionsClipboard();
+        DebugLog.d("剪贴板: " + source + "(" + text.length() + "字), 已同步给所有已连接电脑");
+    }
+
+    /** 菜单“粘贴”按钮: 把共享/电视剪贴板里的文字推给电脑, 电脑上直接 Ctrl+V 即可。 */
     private void pasteFromLocal() {
         try {
-            String text = readLocalClipboardText();
+            String text = SessionHolder.getSharedClipboardText();
+            if (text == null || text.isEmpty()) text = readLocalClipboardText();
             if (text == null || text.isEmpty()) {
                 ToastHelper.show(this, "电视剪贴板里没有文字");
                 return;
             }
+            SessionHolder.updateSharedClipboardFromLocal(text);
             if (client == null || !client.isClipboardReady()) {
                 ToastHelper.show(this, "剪贴板通道还没就绪, 请稍等再试");
                 return;
@@ -781,8 +815,8 @@ public class DesktopActivity extends Activity implements RdpListener {
         }
     }
 
-    // ---------- RdpListener (reader thread) ----------
-    public void onStateChanged(final int state, final String detail) {
+    // ---------- 会话回调 (由 SessionHolder 转发) ----------
+    void onSessionStateChanged(final int state, final String detail) {
         DebugServer.noteState(state, detail);
         ui.post(new Runnable() {
             public void run() {
@@ -813,7 +847,7 @@ public class DesktopActivity extends Activity implements RdpListener {
         }
     }
 
-    public void onFrameUpdated(final int l, final int t, final int r, final int b) {
+    void onSessionFrameUpdated(final int l, final int t, final int r, final int b) {
         // 每个回调都是服务器的一个"完整帧"(RdpClient 已按 Frame Marker 攒好并做了快照)。
         // 但服务器做一次重绘(窗口缩放/滚动)时会把画面拆成多个完整帧连续发来, 每到一帧就画
         // 仍会看到扫描线式刷新。这里按"安静期 + 最大延迟"合并: 同一波连续帧攒到 16ms 没有
@@ -850,7 +884,7 @@ public class DesktopActivity extends Activity implements RdpListener {
         }
     }
 
-    public void onPointer(final int x, final int y, final int hx, final int hy,
+    void onSessionPointer(final int x, final int y, final int hx, final int hy,
                           final int[] argb, final int w, final int h, final boolean visible) {
         ui.post(new Runnable() {
             public void run() {
@@ -865,35 +899,7 @@ public class DesktopActivity extends Activity implements RdpListener {
         });
     }
 
-    public void onClipboardText(final String text) {
-        lastRemoteClipText = text;
-        ui.post(new Runnable() {
-            public void run() {
-                try {
-                    ClipboardManager cm = clipboardMgr != null ? clipboardMgr
-                            : (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                    cm.setPrimaryClip(ClipData.newPlainText("rdp", text));
-                    ToastHelper.show(DesktopActivity.this, "已把电脑上复制的内容同步到电视剪贴板");
-                } catch (Throwable ignored) {
-                }
-            }
-        });
-    }
-
-    public byte[] onRequestClipboardText() {
-        try {
-            String text = readLocalClipboardText();
-            if (text == null || text.isEmpty()) return null;
-            byte[] utf16 = com.literdp.rdp.Ntlm.utf16(text);
-            byte[] out = new byte[utf16.length + 2];
-            System.arraycopy(utf16, 0, out, 0, utf16.length);
-            return out;
-        } catch (Exception ignored) {
-        }
-        return null;
-    }
-
-    public void onSessionEnded(final String reason) {
+    void onSessionEndedUi(final String reason) {
         DebugServer.noteSessionEnded(reason);
         DebugLog.d("会话结束: " + reason);
         if (reconnecting) {
@@ -903,7 +909,6 @@ public class DesktopActivity extends Activity implements RdpListener {
         ui.post(new Runnable() {
             public void run() {
                 if (isFinishing()) return;
-                SessionHolder.clear(DesktopActivity.this);
                 dismissProgress();
                 ToastHelper.show(DesktopActivity.this, reason);
                 if (!isFinishing()) finish();
@@ -911,13 +916,12 @@ public class DesktopActivity extends Activity implements RdpListener {
         });
     }
 
-    public void onError(final String message, final Throwable t) {
+    void onSessionErrorUi(final String message, final Throwable t) {
         DebugServer.noteError(message);
         DebugLog.e("会话错误: " + message, t);
         ui.post(new Runnable() {
             public void run() {
                 if (isFinishing()) return;
-                SessionHolder.clear(DesktopActivity.this);
                 dismissProgress();
                 String detail = message + "\n\n----- 调试日志 (末尾) -----\n" + tail(DebugLog.dump(), 2500);
                 new AlertDialog.Builder(DesktopActivity.this)
@@ -945,6 +949,15 @@ public class DesktopActivity extends Activity implements RdpListener {
         super.onResume();
         if (Prefs.getKeepScreenOn(this)) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        // 从后台/其它应用回来时，若电视剪贴板被复制了新内容，同步进全局共享剪贴板并推给所有电脑
+        try {
+            String local = readLocalClipboardText();
+            if (local != null && !local.isEmpty()) {
+                syncTelevisionClipboardToSessions(local, "电视端剪贴板有新内容");
+            }
+        } catch (Throwable t) {
+            DebugLog.e("onResume 同步剪贴板失败", t);
         }
     }
 
@@ -1006,7 +1019,7 @@ public class DesktopActivity extends Activity implements RdpListener {
     protected void onDestroy() {
         super.onDestroy();
         ui.removeCallbacks(logTicker);
-        SessionHolder.clear(this);
+        SessionHolder.detach(connId, this);
         try {
             if (clipboardMgr != null) clipboardMgr.removePrimaryClipChangedListener(clipListener);
         } catch (Throwable ignored) {
@@ -1015,7 +1028,6 @@ public class DesktopActivity extends Activity implements RdpListener {
             current = null;
             DebugServer.setScreenSource(null);
         }
-        if (client != null) client.disconnect("已退出");
     }
 
     /** 调试 /screen: 把电视上当前渲染的画面 (含光标) 截成 JPEG。任意线程调用, 内部切到 UI 线程。 */

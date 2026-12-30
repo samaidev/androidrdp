@@ -155,10 +155,9 @@ public final class Capabilities {
         s.w16(0x002A);         // orderFlags: NEGOTIATE | ZEROBOUNDSDELTA | COLORINDEX
         int[] support = new int[32];
         support[0] = 1;   // DstBlt
-        support[1] = 1;   // PatBlt
+        support[1] = 1;   // PatBlt / OpaqueRect (同一协商索引)
         support[2] = 1;   // ScrBlt
-        support[10] = 1;  // OpaqueRect
-        support[13] = 1;  // MemBlt
+        support[3] = 1;   // MemBlt (位图缓存绘制) —— 标准 mstsc 依赖此项启用缓存订单
         for (int i = 0; i < 32; i++) s.w8(support[i]);
         s.w16(0);              // textFlags
         s.w16(0);              // orderSupportExFlags

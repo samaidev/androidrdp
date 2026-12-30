@@ -923,6 +923,7 @@ public final class RdpClient {
 
     // ---------- fast-path updates ----------
     private boolean warnedFpComp;
+    private boolean loggedSlowOrders;
 
     private void handleFastpath() {
         if (fastBuf == null || fastLen < 3) return;
@@ -1185,8 +1186,13 @@ public final class RdpClient {
                 break;
             case UPDATETYPE_ORDERS:
                 try {
+                    if (!loggedSlowOrders) {
+                        loggedSlowOrders = true;
+                        log("首次收到慢速通道 orders 更新");
+                    }
                     orders.parseOrders(s);
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    logW("慢速 orders 解析异常: " + e);
                 }
                 notifyFrame();
                 break;

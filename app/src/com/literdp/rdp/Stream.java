@@ -48,6 +48,12 @@ public final class Stream {
         d[p] = (byte) v;
         d[p + 1] = (byte) (v >> 8);
     }
+    public static void w32At(byte[] d, int p, int v) {
+        d[p] = (byte) v;
+        d[p + 1] = (byte) (v >> 8);
+        d[p + 2] = (byte) (v >> 16);
+        d[p + 3] = (byte) (v >> 24);
+    }
 
     // ---------- instance reads ----------
     public int remaining() { return length - pos; }

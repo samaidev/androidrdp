@@ -525,6 +525,10 @@ public final class DebugServer {
             sb.append("rdpdr: cid=").append(cc.getRdpdrChannelId())
                     .append(" rx=").append(cc.dbgRdpdrRx)
                     .append(" tx=").append(cc.dbgRdpdrTx).append('\n');
+            sb.append("rdpsnd: cid=").append(cc.getRdpsndChannelId())
+                    .append(" rx=").append(cc.dbgRdpsndRx)
+                    .append(" tx=").append(cc.dbgRdpsndTx).append('\n');
+            sb.append(cc.getAudioInfo());
         }
         if (lastEventAt > 0) {
             sb.append("lastEventAt: ").append(new java.util.Date(lastEventAt)).append('\n');

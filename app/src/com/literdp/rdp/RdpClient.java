@@ -195,11 +195,16 @@ public final class RdpClient {
     private int cliprdrChannelId = -1;
     private int rdpdrChannelId = -1;
     private int rdpsndChannelId = -1;
-    private int dbgRdpsndRx;
+    public volatile int dbgRdpsndRx;
+    public volatile int dbgRdpsndTx;
+    private int dbgRdpsndLog;
     private RdpDr rdpDr;
-    /** rdpdr / cliprdr 通道分片重组缓冲 (CHANNEL_PDU_HEADER 分包时使用)。 */
+    private RdpSnd rdpSnd;
+    /** rdpdr / cliprdr / rdpsnd 通道分片重组缓冲 (CHANNEL_PDU_HEADER 分包时使用)。 */
     private final java.io.ByteArrayOutputStream rdpdrIn = new java.io.ByteArrayOutputStream();
     private final java.io.ByteArrayOutputStream cliprdrIn = new java.io.ByteArrayOutputStream();
+    private final java.io.ByteArrayOutputStream rdpsndIn = new java.io.ByteArrayOutputStream();
+    private boolean rdpsndFragActive;
     private volatile boolean sessionActive;
     private int bitmapUpdates;
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -279,6 +284,8 @@ public final class RdpClient {
         /** 磁盘重定向: 本地目录路径与在远程显示的盘符名 (如电视 U 盘), 为空则不启用。 */
         public String[] drivePaths;
         public String[] driveNames;
+        /** 远程桌面声音重定向 (rdpsnd): 默认开启, 在电视端输出远程 Windows 声音。 */
+        public boolean audioEnabled = true;
     }
 
     // ---------- lifecycle ----------
@@ -346,12 +353,14 @@ public final class RdpClient {
         if (!running.getAndSet(false)) return;
         sendShutdown();
         drainOutput(200);
+        closeAudio();
         closeTransport();
         listener.onSessionEnded(reason);
     }
 
     private void shutdownInternal(String reason) {
         if (!running.getAndSet(false)) return;
+        closeAudio();
         closeTransport();
         listener.onSessionEnded(reason);
     }
@@ -571,16 +580,30 @@ public final class RdpClient {
     private void doMcs(int selectedProtocol) throws IOException {
         setState(STATE_MCS, "MCS/GCC 建立中");
         boolean wantDrive = cfg.drivePaths != null && cfg.drivePaths.length > 0;
-        // Windows 10/11 的 rdpdr.sys 需要同时协商并加入 rdpsnd 通道, 否则服务端会静默不发 Server Announce!
-        int chanCount = wantDrive ? 3 : 1;
-        String[] names = wantDrive ? new String[]{"cliprdr", "rdpdr", "rdpsnd"} : new String[]{"cliprdr"};
+        boolean wantAudio = cfg.audioEnabled;
+        // MS-RDPEA 明确规定: Windows 服务端只有在客户端同时宣告了 RDPDR 静态虚拟通道时,
+        // 才会在 RDPSND 通道上发送音频数据 ("If RDPDR is not advertised, the server will not
+        // issue any communication on the RDPSND channel")。因此开声音必须同时带 rdpdr 通道;
+        // 反过来为保持已验证的磁盘重定向行为, 开磁盘时也保留 rdpsnd 通道。
+        boolean wantRdpdr = wantDrive || wantAudio;
+        boolean wantSndChan = wantAudio || wantDrive;
+        int chanCount = 1 + (wantRdpdr ? 1 : 0) + (wantSndChan ? 1 : 0);
         int baseOpt = ClipRdr.CHANNEL_OPTION_INITIALIZED | ClipRdr.CHANNEL_OPTION_ENCRYPT_RDP
                 | ClipRdr.CHANNEL_OPTION_COMPRESS_RDP;
         // cliprdr 需要 SHOW_PROTOCOL; rdpdr/rdpsnd 与 FreeRDP 一致不带该选项
         int clipOpt = baseOpt | ClipRdr.CHANNEL_OPTION_SHOW_PROTOCOL;
+        // 与 FreeRDP 一致: rdpsnd 只带 INITIALIZED|ENCRYPT_RDP, 不带 COMPRESS_RDP/SHOW_PROTOCOL,
+        // 否则 Windows 服务端的音频组件可能不启动、rdpsnd 通道一直收不到任何数据
+        int sndOpt = ClipRdr.CHANNEL_OPTION_INITIALIZED | ClipRdr.CHANNEL_OPTION_ENCRYPT_RDP;
         int chanOpt = clipOpt;
-        int[] options = wantDrive ? new int[]{clipOpt, baseOpt, baseOpt} : new int[]{clipOpt};
-        log("GCC 申请虚拟通道: " + java.util.Arrays.toString(names) + " opt=0x" + Integer.toHexString(chanOpt));
+        String[] names = new String[chanCount];
+        int[] options = new int[chanCount];
+        int ci = 0;
+        names[ci] = "cliprdr"; options[ci++] = clipOpt;
+        if (wantRdpdr) { names[ci] = "rdpdr"; options[ci++] = baseOpt; }
+        if (wantSndChan) { names[ci] = "rdpsnd"; options[ci++] = sndOpt; }
+        log("GCC 申请虚拟通道: " + java.util.Arrays.toString(names)
+                + " opt=" + channelOptsHex(names, options));
         byte[] gccBlocks = Gcc.writeClientDataBlocks(cfg.width, cfg.height, cfg.colorDepth,
                 cfg.clientName, selectedProtocol, chanCount, names, options);
         byte[] gccReq = Gcc.writeConferenceCreateRequest(gccBlocks);
@@ -638,14 +661,25 @@ public final class RdpClient {
         byte[] auc = readMcsPacket();
         userId = Mcs.parseAttachUserConfirm(auc);
 
-        cliprdrChannelId = (sg.channelIds != null && sg.channelIds.length > 0)
-                ? sg.channelIds[0] : Mcs.MCS_GLOBAL_CHANNEL_ID + 1;
-        rdpdrChannelId = (wantDrive && sg.channelIds != null && sg.channelIds.length > 1)
-                ? sg.channelIds[1] : -1;
-        rdpsndChannelId = (wantDrive && sg.channelIds != null && sg.channelIds.length > 2)
-                ? sg.channelIds[2] : -1;
-        if (wantDrive && rdpdrChannelId <= 0) {
-            logW("服务器未分配 rdpdr 通道, 本次会话不启用磁盘重定向");
+        int[] srvChans = sg.channelIds;
+        int srvCount = srvChans == null ? 0 : srvChans.length;
+        cliprdrChannelId = srvCount > 0 ? srvChans[0] : Mcs.MCS_GLOBAL_CHANNEL_ID + 1;
+        int chanIdx = 1;
+        rdpdrChannelId = -1;
+        rdpsndChannelId = -1;
+        if (wantRdpdr) {
+            if (srvCount > chanIdx) rdpdrChannelId = srvChans[chanIdx];
+            chanIdx++;
+        }
+        if (wantSndChan) {
+            if (srvCount > chanIdx) rdpsndChannelId = srvChans[chanIdx];
+            chanIdx++;
+        }
+        if (wantRdpdr && rdpdrChannelId <= 0) {
+            logW("服务器未分配 rdpdr 通道, 本次会话不启用磁盘/远程声音");
+        }
+        if (wantSndChan && rdpsndChannelId <= 0) {
+            logW("服务器未分配 rdpsnd 通道, 本次会话无远程声音");
         }
         if (rdpdrChannelId > 0) {
             rdpDr = new RdpDr(cfg.driveNames, cfg.drivePaths, new RdpDr.Sender() {
@@ -654,17 +688,29 @@ public final class RdpClient {
                 }
             });
             rdpDr.setClientName(cfg.clientName);
-            if (!rdpDr.hasDevices()) rdpDr = null;
-            log("RDPDR 初始化: " + (rdpDr != null ? "磁盘 " + rdpDr.describe() : "无可用磁盘"));
+            // 即使没有本地磁盘也要保留 RdpDr 完成协议握手: 服务端 RDPSND 依赖 RDPDR 通道被宣告/响应
+            log("RDPDR 初始化: " + (rdpDr.hasDevices() ? "磁盘 " + rdpDr.describe() : "无磁盘(仅用于满足 RDPSND 依赖)"));
         }
-        int[] channels;
-        if (rdpdrChannelId > 0 && rdpsndChannelId > 0) {
-            channels = new int[]{userId, ioChannelId, cliprdrChannelId, rdpdrChannelId, rdpsndChannelId};
-        } else if (rdpdrChannelId > 0) {
-            channels = new int[]{userId, ioChannelId, cliprdrChannelId, rdpdrChannelId};
+        if (rdpsndChannelId > 0 && wantAudio) {
+            rdpSnd = new RdpSnd(new RdpSnd.Sender() {
+                public void send(byte[] pdu) {
+                    sendChannelPacket(rdpsndChannelId, pdu);
+                }
+            });
+            log("RDPSND 初始化: 音频重定向已启用 (cid=" + rdpsndChannelId + ")");
+        } else if (rdpsndChannelId > 0) {
+            log("RDPSND 通道已加入但音频开关关闭");
         } else {
-            channels = new int[]{userId, ioChannelId, cliprdrChannelId};
+            logW("RDPSND 未启用: channelId=" + rdpsndChannelId + " audio=" + wantAudio);
         }
+        java.util.ArrayList<Integer> joinList = new java.util.ArrayList<Integer>();
+        joinList.add(userId);
+        joinList.add(ioChannelId);
+        joinList.add(cliprdrChannelId);
+        if (rdpdrChannelId > 0) joinList.add(rdpdrChannelId);
+        if (rdpsndChannelId > 0) joinList.add(rdpsndChannelId);
+        int[] channels = new int[joinList.size()];
+        for (int i = 0; i < channels.length; i++) channels[i] = joinList.get(i);
         for (int ch : channels) {
             transport.write(Mcs.buildChannelJoinRequest(userId, ch));
             byte[] cjcf = readMcsPacket();
@@ -806,10 +852,7 @@ public final class RdpClient {
                 continue;
             }
             if (channelId == rdpsndChannelId && rdpsndChannelId > 0) {
-                if (dbgRdpsndRx < 3) {
-                    dbgRdpsndRx++;
-                    log("RDPSND 通道收到 " + s.remaining() + "B (忽略音频)");
-                }
+                handleRdpsndChannel(s);
                 continue;
             }
             if (channelId < 0) {
@@ -1849,6 +1892,11 @@ public final class RdpClient {
             if (dbgRdpdrTx <= 30) {
                 log("RDPDR 通道发送 " + data.length + "B (cid=" + channelId + "): " + hexHead(data, 0, data.length));
             }
+        } else if (channelId == rdpsndChannelId && rdpsndChannelId > 0) {
+            dbgRdpsndTx++;
+            if (dbgRdpsndTx <= 20) {
+                log("RDPSND 通道发送 " + data.length + "B (cid=" + channelId + "): " + hexHead(data, 0, data.length));
+            }
         }
         final int chunk = 1600;
         int total = data.length;
@@ -1873,9 +1921,38 @@ public final class RdpClient {
     public volatile int dbgCliprdrTx;
     private int dbgUnknownChanRx;
 
+    private static String channelOptsHex(String[] names, int[] options) {
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i < names.length; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(names[i]).append("=0x").append(Integer.toHexString(options[i]));
+        }
+        return sb.append('}').toString();
+    }
+
     public boolean isClipboardEnabled() { return clipboardEnabled; }
     public boolean isClipLongNames() { return clipLongNames; }
     public int getRdpdrChannelId() { return rdpdrChannelId; }
+    public int getRdpsndChannelId() { return rdpsndChannelId; }
+
+    /** 当前前台会话才播放远程声音; 后台会话保持通道确认但静音, 避免多台电脑声音混在一起。 */
+    public void setAudioActive(boolean active) {
+        RdpSnd s = rdpSnd;
+        if (s != null) s.setPlaybackEnabled(active);
+    }
+
+    public String getAudioInfo() {
+        RdpSnd s = rdpSnd;
+        return s != null ? s.describe() : "rdpsnd: 未启用(无 rdpsnd 通道或音频关闭)\n";
+    }
+
+    private void closeAudio() {
+        RdpSnd s = rdpSnd;
+        rdpSnd = null;
+        if (s != null) {
+            try { s.close(); } catch (Throwable ignored) {}
+        }
+    }
 
     private static String hexHead(byte[] b, int off, int n) {
         StringBuilder hx = new StringBuilder();
@@ -1929,6 +2006,57 @@ public final class RdpClient {
         }
         if (packet != null && packet.length > 0) {
             d.onPacket(packet);
+        }
+    }
+
+    /** 接收 rdpsnd 通道数据: 去掉/重组 CHANNEL_PDU_HEADER 后交给 RdpSnd 解析播放。 */
+    private void handleRdpsndChannel(Stream s) {
+        try {
+            int len = s.remaining();
+            if (len <= 0) return;
+            if (len < 8) {
+                logW("RDPSND 通道包过短 len=" + len);
+                return;
+            }
+            dbgRdpsndRx++;
+            // 静态虚拟通道数据总是带 8 字节 CHANNEL_PDU_HEADER(totalLength, flags);
+            // 大音频包(如 32KB Wave2)会被拆成多个包: 只有首包带 FIRST(0x01), 中间包 flags=0,
+            // 末包带 LAST(0x02)。不能用 flags 是否含 FIRST/LAST 来判断是否为通道头!
+            int total = Stream.u32(s.data, s.pos);
+            int flags = Stream.u32(s.data, s.pos + 4);
+            int chunk = len - 8;
+            if ((flags & 0x00000001) != 0) {
+                rdpsndIn.reset();
+                rdpsndFragActive = true;
+            } else if (!rdpsndFragActive) {
+                // 没有收到 FIRST 的孤立包: 仍尝试按单包处理, 但打日志提示
+                if (dbgRdpsndLog < 16) {
+                    dbgRdpsndLog++;
+                    logW("RDPSND 收到无 FIRST 的孤立包 len=" + len + " total=" + total
+                            + " flags=0x" + Integer.toHexString(flags));
+                }
+                return;
+            }
+            if (dbgRdpsndLog < 12) {
+                dbgRdpsndLog++;
+                log("RDPSND 通道收到 " + len + "B total=" + total
+                        + " flags=0x" + Integer.toHexString(flags) + " chunk=" + chunk);
+            }
+            rdpsndIn.write(s.data, s.pos + 8, chunk);
+            if ((flags & 0x00000002) == 0) return; // 中间分片, 等后续包
+            rdpsndFragActive = false;
+            byte[] payload = rdpsndIn.toByteArray();
+            rdpsndIn.reset();
+            RdpSnd snd = rdpSnd;
+            if (snd != null) {
+                snd.handlePdu(payload);
+            } else if (dbgRdpsndLog <= 16) {
+                dbgRdpsndLog++;
+                log("RDPSND 音频关闭/未初始化, 忽略 " + payload.length + "B PDU type="
+                        + (payload.length > 0 ? (payload[0] & 0xFF) : -1));
+            }
+        } catch (Exception e) {
+            logW("RDPSND 通道处理异常: " + e);
         }
     }
 
@@ -2107,10 +2235,7 @@ public final class RdpClient {
                 } else if (channelId == rdpdrChannelId && rdpdrChannelId > 0) {
                     handleRdpdrChannel(s);
                 } else if (channelId == rdpsndChannelId && rdpsndChannelId > 0) {
-                    if (dbgRdpsndRx < 3) {
-                        dbgRdpsndRx++;
-                        log("RDPSND 通道收到 " + s.remaining() + "B (忽略音频)");
-                    }
+                    handleRdpsndChannel(s);
                 } else if (channelId == ioChannelId) {
                     Pdu p = parseIoPdu(s);
                     if (p != null) {
@@ -2141,6 +2266,7 @@ public final class RdpClient {
                 logW("单个 PDU 解析异常已跳过: " + e);
             }
         }
+        closeAudio();
     }
 
     public boolean isActive() { return sessionActive; }

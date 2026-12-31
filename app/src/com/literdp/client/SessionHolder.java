@@ -149,6 +149,24 @@ final class SessionHolder {
     private static volatile Context appCtx;
     static volatile String lastSharedClipText;
     static volatile String cachedLocalClipText;
+    /** 当前在前台显示、允许播放远程声音的会话 id; -1 表示没有前台会话(全部静音)。 */
+    private static volatile long audioForegroundId = -1;
+
+    private static void applyAudioForeground(long id) {
+        audioForegroundId = id;
+        List<Session> snapshot;
+        synchronized (LOCK) {
+            snapshot = new ArrayList<Session>(SESSIONS.values());
+        }
+        for (Session s : snapshot) {
+            if (s.client != null) {
+                try {
+                    s.client.setAudioActive(s.connId == id);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
 
     private SessionHolder() {}
 
@@ -194,36 +212,46 @@ final class SessionHolder {
             }
         }
         DebugServer.setCurrentClient(client);
+        if (attachUi != null) applyAudioForeground(con.id);
         client.connect();
         return s;
     }
 
     static void attach(long connId, DesktopActivity a) {
+        boolean found = false;
         synchronized (LOCK) {
             Session s = SESSIONS.get(connId);
             if (s != null) {
                 s.ui = a;
+                found = true;
                 DebugServer.setCurrentClient(s.client);
                 DebugServer.noteState(s.state, s.stateDetail);
             }
         }
+        if (found) applyAudioForeground(connId);
     }
 
     static void detach(long connId, DesktopActivity a) {
+        boolean cleared = false;
         synchronized (LOCK) {
             Session s = SESSIONS.get(connId);
             if (s != null && s.ui == a) {
                 s.ui = null;
+                cleared = true;
             }
         }
+        if (cleared && audioForegroundId == connId) applyAudioForeground(-1);
     }
 
     static void remove(long connId, Session expected) {
+        boolean removed = false;
         synchronized (LOCK) {
             if (SESSIONS.get(connId) == expected) {
                 SESSIONS.remove(connId);
+                removed = true;
             }
         }
+        if (removed && audioForegroundId == connId) applyAudioForeground(-1);
     }
 
     static void close(long connId, String reason) {
@@ -231,6 +259,7 @@ final class SessionHolder {
         synchronized (LOCK) {
             s = SESSIONS.remove(connId);
         }
+        if (audioForegroundId == connId) applyAudioForeground(-1);
         if (s != null && s.client != null) {
             s.ui = null;
             try {

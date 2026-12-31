@@ -220,7 +220,9 @@ public final class Capabilities {
 
     private void putSound(Stream s) {
         capHeader(s, CAPSTYPE_SOUND, 8);
-        s.w16(0); // soundFlags
+        // SOUND_BEEPS_FLAG=1: 向 Windows 服务端声明客户端支持声音输出;
+        // 若为 0, 服务端可能不启用 rdpsnd 音频重定向, 导致 rdpsnd 通道一直没有任何数据。
+        s.w16(0x0001); // soundFlags = SOUND_BEEPS_FLAG
         s.w16(0); // pad2
     }
 

@@ -377,6 +377,66 @@ public final class DebugServer {
         return map;
     }
 
+    /** root 可行性探测: 检查 su 是否存在、直接执行 id / su -c id 的结果。 */
+    private static String rootCheck() {
+        StringBuilder sb = new StringBuilder();
+        String[] paths = {"/system/bin/su", "/system/xbin/su", "/system/sbin/su", "/su/bin/su", "/sbin/su"};
+        for (String p : paths) {
+            java.io.File f = new java.io.File(p);
+            if (f.exists()) {
+                sb.append("found: ").append(p).append(" len=").append(f.length())
+                        .append(" canExec=").append(f.canExecute()).append('\n');
+            }
+        }
+        sb.append("id: ").append(execCapture(new String[]{"/system/bin/id"}, 2500)).append('\n');
+        sb.append("su -c id: ").append(execCapture(new String[]{"/system/xbin/su", "-c", "id"}, 3500)).append('\n');
+        sb.append("su 0 id: ").append(execCapture(new String[]{"/system/xbin/su", "0", "id"}, 3500)).append('\n');
+        return sb.toString();
+    }
+
+    private static String execCapture(String[] cmd, long timeoutMs) {
+        Process proc = null;
+        try {
+            proc = Runtime.getRuntime().exec(cmd);
+            final Process fp = proc;
+            final StringBuilder out = new StringBuilder();
+            Thread reader = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        java.io.BufferedReader br = new java.io.BufferedReader(
+                                new java.io.InputStreamReader(fp.getInputStream()));
+                        java.io.BufferedReader er = new java.io.BufferedReader(
+                                new java.io.InputStreamReader(fp.getErrorStream()));
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            if (out.length() < 2000) out.append(line).append(' ');
+                        }
+                        while ((line = er.readLine()) != null) {
+                            if (out.length() < 2000) out.append("[err]").append(line).append(' ');
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            reader.setDaemon(true);
+            reader.start();
+            reader.join(timeoutMs);
+            int exit = -999;
+            try {
+                exit = proc.exitValue();
+            } catch (Throwable notExited) {
+                try { proc.destroy(); } catch (Throwable ignored) {}
+            }
+            return "exit=" + exit + " out=" + out.toString().trim();
+        } catch (Throwable t) {
+            return "exception=" + t;
+        } finally {
+            if (proc != null) {
+                try { proc.destroy(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     private static String route(String path, Map<String, String> p) {
         if (path == null || path.isEmpty()) path = "/";
         if ("/".equals(path) || "/help".equals(path)) return helpText();
@@ -393,6 +453,7 @@ public final class DebugServer {
         if ("/orders".equals(path)) return ordersDiag();
         if ("/raworders".equals(path)) return rawOrders(p);
         if ("/clip".equals(path)) return clipDiag(p);
+        if ("/rootcheck".equals(path)) return rootCheck();
         return "ERROR: 未知路径 " + path + "\n\n" + helpText();
     }
 
@@ -473,6 +534,13 @@ public final class DebugServer {
         sb.append("\n== 设备 ==\n");
         sb.append("model: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         sb.append("android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+        sb.append("kernel: ").append(System.getProperty("os.version")).append('\n');
+        sb.append("tags: ").append(Build.TAGS).append(", type: ").append(Build.TYPE).append('\n');
+        sb.append("abi: ").append(Build.CPU_ABI).append(" / ").append(Build.CPU_ABI2).append('\n');
+        boolean hasSu = new java.io.File("/system/bin/su").exists()
+                || new java.io.File("/system/xbin/su").exists()
+                || new java.io.File("/system/sbin/su").exists();
+        sb.append("suFile: ").append(hasSu).append('\n');
         sb.append("\n== 调试服务 ==\n");
         sb.append("running: ").append(isRunning()).append('\n');
         sb.append("port: ").append(boundPort).append('\n');

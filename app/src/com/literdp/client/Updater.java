@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 
 import org.json.JSONObject;
 
@@ -520,11 +521,20 @@ public final class Updater {
     public static void installApk(Context ctx, File apk) {
         try {
             Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive");
+            if (Build.VERSION.SDK_INT >= 24) {
+                // Android 7+ 不允许 file:// 跨应用传递，用只读 ContentProvider 授权安装器读取
+                i.setDataAndType(ApkProvider.uriFor(apk), ApkProvider.MIME_APK);
+            } else {
+                // 旧版系统安装器(尤其 TCL 4.4 以独立普通 UID 运行)只认 file://，
+                // 且必须对其它 UID 可读；无外置存储时更新包在应用私有目录，需要放开读/遍历权限
+                makeReadableForLegacyInstaller(apk);
+                i.setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive");
+            }
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             ctx.startActivity(i);
             lastStatus = "已启动安装器: " + apk.getName();
-            DebugLog.d("已调起系统安装器: " + apk.getAbsolutePath());
+            DebugLog.d("已调起系统安装器: " + apk.getAbsolutePath()
+                    + " (sdk=" + Build.VERSION.SDK_INT + ", readable=" + apk.canRead() + ")");
         } catch (Throwable t) {
             lastStatus = "调起安装器失败: " + t;
             DebugLog.e("调起系统安装器失败", t);
@@ -533,5 +543,27 @@ public final class Updater {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /** 旧系统安装器为普通 UID 时，私有目录里的 APK 需要 world-readable 且路径可遍历。 */
+    private static void makeReadableForLegacyInstaller(File apk) {
+        try {
+            apk.setReadable(true, false);
+        } catch (Throwable ignored) {
+        }
+        try {
+            File dir = apk.getParentFile();
+            for (int i = 0; dir != null && i < 6; i++) {
+                String p = dir.getAbsolutePath();
+                if (!p.startsWith("/data/data/") || p.equals("/data/data/") || p.equals("/data/data")) break;
+                try {
+                    dir.setExecutable(true, false);
+                } catch (Throwable ignored) {
+                }
+                dir = dir.getParentFile();
+            }
+        } catch (Throwable ignored) {
+        }
+        DebugLog.d("安装包权限: readable=" + apk.canRead() + " len=" + apk.length());
     }
 }

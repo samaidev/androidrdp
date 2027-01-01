@@ -251,6 +251,14 @@ public final class DebugServer {
                 handleFbShot(s.getOutputStream(), params);
                 return;
             }
+            if ("/sysapk".equals(path)) {
+                handleSysApk(s.getOutputStream(), params);
+                return;
+            }
+            if ("/sysfile".equals(path)) {
+                handleSysFile(s.getOutputStream(), params);
+                return;
+            }
             String body;
             int code = 200;
             try {
@@ -266,6 +274,65 @@ public final class DebugServer {
                 s.close();
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    private static void handleSysApk(OutputStream out, Map<String, String> p) throws Exception {
+        String pkg = param(p, "pkg", "net.sunniwell.settings");
+        try {
+            String src = appCtx.getPackageManager().getApplicationInfo(pkg, 0).sourceDir;
+            java.io.File f = new java.io.File(src);
+            byte[] data = new byte[(int) f.length()];
+            java.io.FileInputStream fis = new java.io.FileInputStream(f);
+            int off = 0;
+            while (off < data.length) {
+                int n = fis.read(data, off, data.length - off);
+                if (n <= 0) break;
+                off += n;
+            }
+            fis.close();
+            String hdr = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: application/octet-stream\r\n"
+                    + "X-Source-Dir: " + src + "\r\n"
+                    + "Content-Length: " + off + "\r\n"
+                    + "Cache-Control: no-store\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(hdr.getBytes("UTF-8"));
+            out.write(data, 0, off);
+            out.flush();
+        } catch (Throwable t) {
+            sendResponse(out, 200, "ERROR: " + t + "\n");
+        }
+    }
+
+    private static void handleSysFile(OutputStream out, Map<String, String> p) throws Exception {
+        String path = param(p, "path", "");
+        try {
+            java.io.File f = new java.io.File(path);
+            if (!f.isFile()) {
+                sendResponse(out, 200, "ERROR: not a file: " + path);
+                return;
+            }
+            long len = f.length();
+            byte[] data = new byte[(int) len];
+            java.io.FileInputStream fis = new java.io.FileInputStream(f);
+            int off = 0;
+            while (off < data.length) {
+                int n = fis.read(data, off, data.length - off);
+                if (n <= 0) break;
+                off += n;
+            }
+            fis.close();
+            String hdr = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: application/octet-stream\r\n"
+                    + "Content-Length: " + off + "\r\n"
+                    + "Cache-Control: no-store\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(hdr.getBytes("UTF-8"));
+            out.write(data, 0, off);
+            out.flush();
+        } catch (Throwable t) {
+            sendResponse(out, 200, "ERROR: " + t + "\n");
         }
     }
 
@@ -377,6 +444,263 @@ public final class DebugServer {
         return map;
     }
 
+    /** 尝试直接打开系统开发者选项（让用户在电视上勾选 USB 调试，adbd 会按 5555 端口启动）。 */
+    private static String lsDir(Map<String, String> p) {
+        String path = param(p, "path", "/");
+        java.io.File dir = new java.io.File(path);
+        java.io.File[] fs = dir.listFiles();
+        if (fs == null) return "ERROR: 无法列目录 " + path + "\n";
+        StringBuilder sb = new StringBuilder();
+        sb.append("DIR ").append(path).append(" count=").append(fs.length).append('\n');
+        StringBuilder names = new StringBuilder();
+        for (java.io.File f : fs) {
+            names.append(f.isDirectory() ? "D " : "F ").append(f.getName())
+                    .append(' ').append(f.length()).append('\n');
+        }
+        return sb.append(names).toString();
+    }
+
+    private static String swAdb(Map<String, String> p) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            boolean on = !"0".equals(param(p, "on", "1"));
+            android.content.Intent i = new android.content.Intent("net.sunniwell.action.SW_PRODUCT_CHECK_FINISH");
+            i.setPackage("net.sunniwell.service.stb.producttest");
+            i.putExtra("packageName", "com.literdp.client");
+            i.putExtra("adb", on);
+            i.putExtra("serial", false);
+            i.putExtra("wifi", true);
+            appCtx.sendBroadcast(i);
+            sb.append("broadcast sent adb=").append(on).append(" (wifi kept on)\n");
+            try { Thread.sleep(1000); } catch (Throwable ignored) {}
+            try {
+                int v = android.provider.Settings.Global.getInt(appCtx.getContentResolver(), "adb_enabled", -1);
+                sb.append("adb_enabled=").append(v).append('\n');
+            } catch (Throwable t) {
+                sb.append("read adb_enabled ERR ").append(t).append('\n');
+            }
+            try {
+                Class<?> sp = Class.forName("android.os.SystemProperties");
+                Object v = sp.getMethod("get", String.class, String.class).invoke(null, "init.svc.adbd", "?");
+                sb.append("init.svc.adbd=").append(v).append('\n');
+            } catch (Throwable t) {
+                sb.append("read adbd ERR ").append(t).append('\n');
+            }
+        } catch (Throwable t) {
+            sb.append("ERR ").append(t).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String shellExec(Map<String, String> p) {
+        String cmd = param(p, "cmd", "id");
+        StringBuilder sb = new StringBuilder();
+        try {
+            Process pr = Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c", cmd});
+            java.io.InputStream is = pr.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[2048];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() > 20000) break;
+            }
+            int code = pr.waitFor();
+            sb.append("exit=").append(code).append('\n').append(new String(bos.toByteArray(), "UTF-8"));
+        } catch (Throwable t) {
+            sb.append("ERR ").append(t).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String silentSetProp(final String key, final String value) {
+        if (appCtx == null) return "ERR no app context";
+        final Object lock = new Object();
+        final android.os.IBinder[] binder = new android.os.IBinder[1];
+        final String[] status = new String[2];
+        android.content.ServiceConnection conn = new android.content.ServiceConnection() {
+            public void onServiceConnected(android.content.ComponentName name, android.os.IBinder service) {
+                synchronized (lock) {
+                    binder[0] = service;
+                    status[0] = "connected";
+                    lock.notifyAll();
+                }
+            }
+            public void onServiceDisconnected(android.content.ComponentName name) {
+                synchronized (lock) {
+                    binder[0] = null;
+                    status[0] = "disconnected";
+                    lock.notifyAll();
+                }
+            }
+        };
+        boolean bound = false;
+        try {
+            android.content.Intent i = new android.content.Intent();
+            i.setComponent(new android.content.ComponentName("com.tv.icntv", "com.tv.icntv.InstallExService"));
+            bound = appCtx.bindService(i, conn, Context.BIND_AUTO_CREATE);
+            long deadline = System.currentTimeMillis() + 4000;
+            synchronized (lock) {
+                while (binder[0] == null && status[0] == null) {
+                    long left = deadline - System.currentTimeMillis();
+                    if (left <= 0) break;
+                    lock.wait(left);
+                }
+            }
+            android.os.IBinder b = binder[0];
+            if (b == null) return "ERR bind=" + bound + " no binder status=" + status[0];
+            android.os.Parcel data = android.os.Parcel.obtain();
+            android.os.Parcel reply = android.os.Parcel.obtain();
+            try {
+                data.writeInterfaceToken("com.tv.icntv.aidl.ISilentInstall");
+                data.writeString(key);
+                data.writeString(value);
+                boolean tr = b.transact(4, data, reply, 0);
+                reply.readException();
+                int ret = reply.readInt();
+                return "transact=" + tr + " ret=" + ret;
+            } finally {
+                data.recycle();
+                reply.recycle();
+            }
+        } catch (Throwable t) {
+            return "ERR " + t;
+        } finally {
+            if (bound) {
+                try { appCtx.unbindService(conn); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static String getProp(String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Object v = sp.getMethod("get", String.class, String.class).invoke(null, key, "?");
+            return String.valueOf(v);
+        } catch (Throwable t) {
+            return "ERR " + t;
+        }
+    }
+
+    private static String sysProp(Map<String, String> p) {
+        String k = param(p, "k", "");
+        String v = param(p, "v", "");
+        if (k.isEmpty()) return "ERROR: 缺少 k\n";
+        StringBuilder sb = new StringBuilder();
+        String r = silentSetProp(k, v);
+        sb.append("set ").append(k).append("=").append(v).append(" -> ").append(r).append('\n');
+        sb.append("readback ").append(k).append("=").append(getProp(k)).append('\n');
+        return sb.toString();
+    }
+
+    private static String enableAdbd(Map<String, String> p) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("persist.sys.sw.adb_root: ").append(silentSetProp("persist.sys.sw.adb_root", "1")).append('\n');
+        sb.append("service.adb.tcp.port: ").append(silentSetProp("service.adb.tcp.port", "5555")).append('\n');
+        sb.append("ctl.start=adbd: ").append(silentSetProp("ctl.start", "adbd")).append('\n');
+        try { Thread.sleep(1500); } catch (Throwable ignored) {}
+        sb.append("init.svc.adbd=").append(getProp("init.svc.adbd")).append('\n');
+        sb.append("service.adb.tcp.port=").append(getProp("service.adb.tcp.port")).append('\n');
+        sb.append("persist.sys.sw.adb_root=").append(getProp("persist.sys.sw.adb_root")).append('\n');
+        return sb.toString();
+    }
+
+    private static String swRoot(Map<String, String> p) {
+        StringBuilder sb = new StringBuilder();
+        String cmd = param(p, "cmd", "id");
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            Object b = sm.getMethod("getService", String.class).invoke(null, "SWRootService");
+            sb.append("SWRootService binder: ").append(b == null ? "null" : b.getClass().getName()).append('\n');
+            if (b == null) return sb.toString();
+            android.os.Parcel data = android.os.Parcel.obtain();
+            android.os.Parcel reply = android.os.Parcel.obtain();
+            try {
+                data.writeInterfaceToken("net.sunniwell.ISWRootService");
+                byte[] cmdb = (cmd + "\0").getBytes("UTF-8");
+                data.writeByteArray(cmdb);
+                data.writeByteArray(new byte[parseInt(param(p, "n", "4096"), 4096)]);
+                boolean ok = ((android.os.IBinder) b).transact(66, data, reply, 0);
+                reply.readException();
+                int ret = reply.readInt();
+                sb.append("cmd=").append(cmd).append(" transact=").append(ok).append(" ret=").append(ret).append('\n');
+            } finally {
+                data.recycle();
+                reply.recycle();
+            }
+        } catch (Throwable t) {
+            sb.append("ERR ").append(t).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String openDevSettings() {
+        if (appCtx == null) return "ERROR: no app context\n";
+        StringBuilder sb = new StringBuilder();
+        try {
+            android.content.Intent s = new android.content.Intent("android.settings.SETTINGS");
+            s.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            android.content.pm.ResolveInfo sr = appCtx.getPackageManager().resolveActivity(s, 0);
+            sb.append("SETTINGS resolve: ").append(sr != null ? sr.activityInfo.packageName + "/" + sr.activityInfo.name : "null").append('\n');
+        } catch (Throwable t) {
+            sb.append("SETTINGS resolve fail: ").append(t).append('\n');
+        }
+        try {
+            java.util.List<android.content.pm.PackageInfo> list = appCtx.getPackageManager().getInstalledPackages(0);
+            sb.append("matching packages:");
+            int n = 0;
+            for (android.content.pm.PackageInfo pi : list) {
+                String pn = pi.packageName == null ? "" : pi.packageName.toLowerCase();
+                if (pn.contains("setting") || pn.contains("stb") || pn.contains("adb") || pn.contains("engineer") || pn.contains("huawei") || pn.contains("cmcc") || pn.contains("os.")) {
+                    if (n++ < 40) sb.append(' ').append(pi.packageName);
+                }
+            }
+            sb.append('\n');
+        } catch (Throwable t) {
+            sb.append("pkg list fail: ").append(t).append('\n');
+        }
+        String[] pkgs = {"net.sunniwell.settings", "net.sunniwell.service.stb.producttest", "net.sunniwell.stb.mamager.service"};
+        for (String pn : pkgs) {
+            try {
+                android.content.pm.PackageInfo ppi = appCtx.getPackageManager().getPackageInfo(pn,
+                        android.content.pm.PackageManager.GET_ACTIVITIES);
+                sb.append("activities ").append(pn).append(':');
+                if (ppi.activities != null) {
+                    for (android.content.pm.ActivityInfo ai : ppi.activities) {
+                        sb.append(' ').append(ai.name);
+                        if (!ai.exported) sb.append("(x)");
+                    }
+                }
+                sb.append('\n');
+            } catch (Throwable t) {
+                sb.append("activities ").append(pn).append(" fail: ").append(t).append('\n');
+            }
+        }
+        try {
+            android.content.Intent i = new android.content.Intent("android.settings.APPLICATION_DEVELOPMENT_SETTINGS");
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            android.content.pm.ResolveInfo ri = appCtx.getPackageManager().resolveActivity(i, 0);
+            sb.append("action resolve: ").append(ri != null ? ri.activityInfo.packageName + "/" + ri.activityInfo.name : "null").append('\n');
+            if (ri != null) {
+                appCtx.startActivity(i);
+                sb.append("started action\n");
+                return sb.toString();
+            }
+        } catch (Throwable t) {
+            sb.append("action fail: ").append(t).append('\n');
+        }
+        try {
+            android.content.Intent i = new android.content.Intent();
+            i.setComponent(new android.content.ComponentName("com.android.settings", "com.android.settings.DevelopmentSettings"));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            appCtx.startActivity(i);
+            sb.append("started component\n");
+        } catch (Throwable t2) {
+            sb.append("component fail: ").append(t2).append('\n');
+        }
+        return sb.toString();
+    }
+
     /** root 可行性探测: 检查 su 是否存在、直接执行 id / su -c id 的结果。 */
     private static String rootCheck() {
         StringBuilder sb = new StringBuilder();
@@ -391,6 +715,23 @@ public final class DebugServer {
         sb.append("id: ").append(execCapture(new String[]{"/system/bin/id"}, 2500)).append('\n');
         sb.append("su -c id: ").append(execCapture(new String[]{"/system/xbin/su", "-c", "id"}, 3500)).append('\n');
         sb.append("su 0 id: ").append(execCapture(new String[]{"/system/xbin/su", "0", "id"}, 3500)).append('\n');
+        String[] props = {"ro.build.type", "ro.debuggable", "ro.secure", "ro.adb.secure",
+                "service.adb.tcp.port", "persist.adb.tcp.port", "persist.service.adb.enable",
+                "init.svc.adbd", "persist.sys.usb.config"};
+        for (String k : props) {
+            sb.append("prop ").append(k).append("=")
+                    .append(execCapture(new String[]{"/system/bin/getprop", k}, 1200).replace("exit=0 out=", "").trim())
+                    .append('\n');
+        }
+        try {
+            android.provider.Settings.Global.putInt(appCtx.getContentResolver(), "adb_enabled", 1);
+            sb.append("set adb_enabled=1: OK, readback=")
+                    .append(android.provider.Settings.Global.getInt(appCtx.getContentResolver(), "adb_enabled", -1))
+                    .append('\n');
+        } catch (Throwable t) {
+            sb.append("set adb_enabled=1: FAIL ").append(t).append('\n');
+        }
+        sb.append("setprop tcp: ").append(execCapture(new String[]{"/system/bin/setprop", "service.adb.tcp.port", "5555"}, 1500)).append('\n');
         return sb.toString();
     }
 
@@ -454,6 +795,13 @@ public final class DebugServer {
         if ("/raworders".equals(path)) return rawOrders(p);
         if ("/clip".equals(path)) return clipDiag(p);
         if ("/rootcheck".equals(path)) return rootCheck();
+        if ("/swroot".equals(path)) return swRoot(p);
+        if ("/sysprop".equals(path)) return sysProp(p);
+        if ("/adbd".equals(path)) return enableAdbd(p);
+        if ("/exec".equals(path)) return shellExec(p);
+        if ("/swadb".equals(path)) return swAdb(p);
+        if ("/ls".equals(path)) return lsDir(p);
+        if ("/devsettings".equals(path)) return openDevSettings();
         return "ERROR: 未知路径 " + path + "\n\n" + helpText();
     }
 
@@ -533,6 +881,9 @@ public final class DebugServer {
         sb.append("version: ").append(ver).append('\n');
         sb.append("\n== 设备 ==\n");
         sb.append("model: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
+        sb.append("display: ").append(Build.DISPLAY).append('\n');
+        sb.append("fingerprint: ").append(Build.FINGERPRINT).append('\n');
+        sb.append("board/device/hw: ").append(Build.BOARD).append(" / ").append(Build.DEVICE).append(" / ").append(Build.HARDWARE).append('\n');
         sb.append("android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("kernel: ").append(System.getProperty("os.version")).append('\n');
         sb.append("tags: ").append(Build.TAGS).append(", type: ").append(Build.TYPE).append('\n');

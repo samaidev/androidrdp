@@ -36,6 +36,8 @@ public final class Store {
         public boolean disableTheming = true;
         public boolean enableFontSmoothing = false;
         public long lastUsed;
+        /** 手动排序顺序值, 越小越靠前。 */
+        public int sortOrder;
 
         public String label() {
             return name + " (" + host + ":" + port + ")";
@@ -43,7 +45,7 @@ public final class Store {
     }
 
     private static final String DB_NAME = "literdp.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
     private static final String TABLE = "connections";
 
     private final SQLiteDatabase db;
@@ -147,7 +149,7 @@ public final class Store {
 
     public java.util.List<Connection> list() {
         java.util.List<Connection> out = new java.util.ArrayList<Connection>();
-        Cursor c = db.query(TABLE, null, null, null, null, null, "lastUsed DESC");
+        Cursor c = db.query(TABLE, null, null, null, null, null, "_id ASC");
         try {
             while (c.moveToNext()) {
                 Connection con = new Connection();
@@ -168,6 +170,7 @@ public final class Store {
                 con.disableTheming = c.getInt(14) != 0;
                 con.enableFontSmoothing = c.getInt(15) != 0;
                 con.lastUsed = c.getLong(16);
+                con.sortOrder = c.getInt(17);
                 out.add(con);
             }
         } finally {
@@ -195,10 +198,80 @@ public final class Store {
         v.put("fontSmoothing", con.enableFontSmoothing ? 1 : 0);
         v.put("lastUsed", con.lastUsed);
         if (con.id >= 0) {
+            v.put("sortOrder", con.sortOrder);
             db.update(TABLE, v, "_id=?", new String[]{String.valueOf(con.id)});
         } else {
+            con.sortOrder = nextSortOrder();
+            v.put("sortOrder", con.sortOrder);
             con.id = db.insert(TABLE, null, v);
         }
+    }
+
+    private int nextSortOrder() {
+        Cursor c = db.rawQuery("SELECT COALESCE(MAX(sortOrder), -1) + 1 FROM " + TABLE, null);
+        try {
+            return c.moveToFirst() ? c.getInt(0) : 0;
+        } finally {
+            c.close();
+        }
+    }
+
+    /** 把当前显示顺序写入手动排序值 (手动排序模式切换时调用)。 */
+    public void saveManualOrder(java.util.List<Connection> ordered) {
+        if (ordered == null) return;
+        for (int i = 0; i < ordered.size(); i++) {
+            Connection con = ordered.get(i);
+            con.sortOrder = i;
+            ContentValues v = new ContentValues();
+            v.put("sortOrder", i);
+            db.update(TABLE, v, "_id=?", new String[]{String.valueOf(con.id)});
+        }
+    }
+
+    // ---------- 列表排序 ----------
+    public static final int SORT_RECENT = 0;
+    public static final int SORT_NAME = 1;
+    public static final int SORT_HOST = 2;
+    public static final int SORT_MANUAL = 3;
+
+    public static final String[] SORT_NAMES = new String[]{"最近使用", "按名称", "按地址", "手动排序"};
+
+    public static String sortName(int mode) {
+        return SORT_NAMES[(mode >= 0 && mode < SORT_NAMES.length) ? mode : 0];
+    }
+
+    public static void sort(java.util.List<Connection> list, final int mode) {
+        if (list == null || list.size() < 2) return;
+        java.util.Collections.sort(list, new java.util.Comparator<Connection>() {
+            public int compare(Connection a, Connection b) {
+                if (a == null && b == null) return 0;
+                if (a == null) return 1;
+                if (b == null) return -1;
+                int r;
+                if (mode == SORT_NAME) {
+                    r = key(a.name, a.host).compareToIgnoreCase(key(b.name, b.host));
+                    if (r != 0) return r;
+                } else if (mode == SORT_HOST) {
+                    r = key(a.host, a.name).compareToIgnoreCase(key(b.host, b.name));
+                    if (r != 0) return r;
+                } else if (mode == SORT_MANUAL) {
+                    r = a.sortOrder < b.sortOrder ? -1 : (a.sortOrder > b.sortOrder ? 1 : 0);
+                    if (r != 0) return r;
+                } else {
+                    r = a.lastUsed < b.lastUsed ? 1 : (a.lastUsed > b.lastUsed ? -1 : 0);
+                    if (r != 0) return r;
+                }
+                r = key(a.name, a.host).compareToIgnoreCase(key(b.name, b.host));
+                if (r != 0) return r;
+                return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+            }
+        });
+    }
+
+    private static String key(String s, String fallback) {
+        if (s != null && !s.trim().isEmpty()) return s.trim();
+        if (fallback != null) return fallback.trim();
+        return "";
     }
 
     public void touch(Connection con) {
@@ -220,11 +293,18 @@ public final class Store {
                     "name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT," +
                     "domain TEXT, width INTEGER, height INTEGER, colorDepth INTEGER," +
                     "securityMode INTEGER, noWallpaper INTEGER, noWinDrag INTEGER," +
-                    "noMenuAnim INTEGER, noThemes INTEGER, fontSmoothing INTEGER, lastUsed INTEGER)");
+                    "noMenuAnim INTEGER, noThemes INTEGER, fontSmoothing INTEGER, lastUsed INTEGER," +
+                    "sortOrder INTEGER DEFAULT 0)");
         }
 
         @Override
         public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+            if (oldVersion < 2) {
+                try {
+                    db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN sortOrder INTEGER DEFAULT 0");
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 }

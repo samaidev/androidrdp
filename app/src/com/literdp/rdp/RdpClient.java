@@ -204,6 +204,8 @@ public final class RdpClient {
     private final java.io.ByteArrayOutputStream rdpdrIn = new java.io.ByteArrayOutputStream();
     private final java.io.ByteArrayOutputStream cliprdrIn = new java.io.ByteArrayOutputStream();
     private final java.io.ByteArrayOutputStream rdpsndIn = new java.io.ByteArrayOutputStream();
+    private boolean rdpdrFragActive;
+    private boolean cliprdrFragActive;
     private boolean rdpsndFragActive;
     private volatile boolean sessionActive;
     private int bitmapUpdates;
@@ -354,6 +356,7 @@ public final class RdpClient {
         sendShutdown();
         drainOutput(200);
         closeAudio();
+        closeRdpDr();
         closeTransport();
         listener.onSessionEnded(reason);
     }
@@ -361,6 +364,7 @@ public final class RdpClient {
     private void shutdownInternal(String reason) {
         if (!running.getAndSet(false)) return;
         closeAudio();
+        closeRdpDr();
         closeTransport();
         listener.onSessionEnded(reason);
     }
@@ -688,6 +692,7 @@ public final class RdpClient {
                 }
             });
             rdpDr.setClientName(cfg.clientName);
+            rdpDr.startMonitor();
             // 即使没有本地磁盘也要保留 RdpDr 完成协议握手: 服务端 RDPSND 依赖 RDPDR 通道被宣告/响应
             log("RDPDR 初始化: " + (rdpDr.hasDevices() ? "磁盘 " + rdpDr.describe() : "无磁盘(仅用于满足 RDPSND 依赖)"));
         }
@@ -1954,6 +1959,14 @@ public final class RdpClient {
         }
     }
 
+    private void closeRdpDr() {
+        RdpDr d = rdpDr;
+        rdpDr = null;
+        if (d != null) {
+            try { d.close(); } catch (Throwable ignored) {}
+        }
+    }
+
     private static String hexHead(byte[] b, int off, int n) {
         StringBuilder hx = new StringBuilder();
         int m = Math.min(n, 40);
@@ -1971,31 +1984,44 @@ public final class RdpClient {
             dbgRdpdrRx++;
             log("RDPDR 通道收到 " + len + "B: " + hexHead(b, 0, len));
         }
-        // 优先按标准 CHANNEL_PDU_HEADER(totalLength, flags) 判断并重组分片
-        if (len >= 8) {
-            int total = Stream.u32(b, 0);
-            int flags = Stream.u32(b, 4);
-            boolean looksFramed = total >= 4 && total <= 4 * 1024 * 1024 && (flags & 0x03) != 0;
-            if (looksFramed) {
-                if ((flags & 0x00000001) != 0) rdpdrIn.reset();
-                rdpdrIn.write(b, 8, len - 8);
-                if ((flags & 0x00000002) != 0) {
-                    byte[] full = rdpdrIn.toByteArray();
-                    rdpdrIn.reset();
-                    dispatchRdpdr(full);
+        // 静态虚拟通道数据一定带 8 字节 CHANNEL_PDU_HEADER(totalLength, flags)。
+        // 大包(例如写入文件的 128KB IRP_WRITE)会被拆成很多 1600B 分片: 仅首片带 FIRST(0x01),
+        // 中间片 flags=0, 末尾片带 LAST(0x02)。必须按状态机完整重组, 不能按 flags 猜是否有头。
+        if (len < 8) {
+            logW("RDPDR 通道包过短 len=" + len);
+            return;
+        }
+        int total = Stream.u32(b, 0);
+        int flags = Stream.u32(b, 4);
+        int chunk = len - 8;
+        if ((flags & 0x00000001) != 0) {
+            rdpdrIn.reset();
+            rdpdrFragActive = true;
+        } else if (!rdpdrFragActive) {
+            // 少数服务端可能发裸 RDPDR 包(无分片头)
+            if (len >= 4) {
+                int comp = Stream.u16(b, 0);
+                if (comp == 0x4472 || comp == 0x5052) {
+                    dispatchRdpdr(b);
+                    return;
                 }
-                return;
             }
+            logW("RDPDR 收到无 FIRST 的孤立包 len=" + len + " total=" + total
+                    + " flags=0x" + Integer.toHexString(flags));
+            return;
         }
-        // 少数服务端可能发裸 RDPDR 包(无分片头)
-        if (len >= 4) {
-            int comp = Stream.u16(b, 0);
-            if (comp == 0x4472 || comp == 0x5052) {
-                dispatchRdpdr(b);
-                return;
-            }
+        if (rdpdrIn.size() + chunk > 8 * 1024 * 1024) {
+            rdpdrIn.reset();
+            rdpdrFragActive = false;
+            logW("RDPDR 分片重组超过 8MB, 丢弃当前包 total=" + total);
+            return;
         }
-        logW("RDPDR 通道头异常 len=" + len + " head=" + hexHead(b, 0, len));
+        rdpdrIn.write(b, 8, chunk);
+        if ((flags & 0x00000002) == 0) return; // 中间分片, 等后续包
+        rdpdrFragActive = false;
+        byte[] full = rdpdrIn.toByteArray();
+        rdpdrIn.reset();
+        dispatchRdpdr(full);
     }
 
     private void dispatchRdpdr(byte[] packet) {
@@ -2092,24 +2118,31 @@ public final class RdpClient {
                 log("剪贴板通道收到 " + len + "B: " + hexHead(s.data, s.pos, len));
             }
             byte[] payload;
-            if (len >= 8) {
-                int total = Stream.u32(s.data, s.pos);
-                int flags = Stream.u32(s.data, s.pos + 4);
-                boolean looksFramed = total >= 8 && total <= 4 * 1024 * 1024 && (flags & 0x03) != 0;
-                if (looksFramed) {
-                    if ((flags & 0x00000001) != 0) cliprdrIn.reset();
-                    cliprdrIn.write(s.data, s.pos + 8, len - 8);
-                    if ((flags & 0x00000002) == 0) return; // 等待后续分片
-                    payload = cliprdrIn.toByteArray();
-                    cliprdrIn.reset();
-                } else {
-                    payload = new byte[len];
-                    System.arraycopy(s.data, s.pos, payload, 0, len);
-                }
-            } else {
-                payload = new byte[len];
-                System.arraycopy(s.data, s.pos, payload, 0, len);
+            if (len < 8) {
+                logW("剪贴板通道包过短 len=" + len);
+                return;
             }
+            int total = Stream.u32(s.data, s.pos);
+            int flags = Stream.u32(s.data, s.pos + 4);
+            if ((flags & 0x00000001) != 0) {
+                cliprdrIn.reset();
+                cliprdrFragActive = true;
+            } else if (!cliprdrFragActive) {
+                logW("剪贴板收到无 FIRST 的孤立包 len=" + len + " total=" + total
+                        + " flags=0x" + Integer.toHexString(flags));
+                return;
+            }
+            if (cliprdrIn.size() + (len - 8) > 16 * 1024 * 1024) {
+                cliprdrIn.reset();
+                cliprdrFragActive = false;
+                logW("剪贴板分片重组超过 16MB, 丢弃当前包 total=" + total);
+                return;
+            }
+            cliprdrIn.write(s.data, s.pos + 8, len - 8);
+            if ((flags & 0x00000002) == 0) return; // 等待后续分片
+            cliprdrFragActive = false;
+            payload = cliprdrIn.toByteArray();
+            cliprdrIn.reset();
             handleCliprdrPdu(payload);
         } catch (Exception e) {
             logW("剪贴板通道处理异常: " + e);
@@ -2267,6 +2300,7 @@ public final class RdpClient {
             }
         }
         closeAudio();
+        closeRdpDr();
     }
 
     public boolean isActive() { return sessionActive; }

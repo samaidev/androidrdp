@@ -32,6 +32,7 @@ public final class RdpDr {
     private static final int PAKID_CLIENTID_CONFIRM = 0x4343;
     private static final int PAKID_CLIENT_NAME = 0x434E;
     private static final int PAKID_DEVICELIST_ANNOUNCE = 0x4441;
+    private static final int PAKID_DEVICELIST_REMOVE = 0x444D;
     private static final int PAKID_DEVICE_REPLY = 0x6472;
     private static final int PAKID_DEVICE_IOREQUEST = 0x4952;
     private static final int PAKID_DEVICE_IOCOMPLETION = 0x4943;
@@ -126,6 +127,8 @@ public final class RdpDr {
         String name;
         String rootPath;
         File root;
+        boolean checkMount;
+        volatile boolean removed;
     }
 
     private static final class Entry {
@@ -152,6 +155,9 @@ public final class RdpDr {
     private int nextFileId = 1;
 
     private int dbgOther;
+    private int dbgIrpErrors;
+    private volatile boolean closed;
+    private Thread monitorThread;
     private boolean haveServerCaps;
     private boolean haveClientId;
     private boolean devicesAnnounced;
@@ -175,6 +181,7 @@ public final class RdpDr {
                 d.root = f.getAbsoluteFile();
             }
             d.rootPath = d.root.getPath();
+            d.checkMount = isPathMounted(d.rootPath);
             list.add(d);
         }
         devices = list.toArray(new Device[0]);
@@ -209,8 +216,121 @@ public final class RdpDr {
         if (n != null && !n.isEmpty()) clientName = n;
     }
 
+    /** 启动 U 盘拔出监测线程: 拔出后主动通知 Windows 移除磁盘图标并关闭本地句柄。 */
+    public synchronized void startMonitor() {
+        if (monitorThread != null || closed || devices.length == 0) return;
+        monitorThread = new Thread(new Runnable() {
+            public void run() {
+                while (!closed) {
+                    try {
+                        Thread.sleep(800);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                    try {
+                        checkDevices();
+                    } catch (Throwable t) {
+                        RdpClient.logW("RDPDR 设备监测异常: " + t);
+                    }
+                }
+            }
+        }, "rdpdr-usb-monitor");
+        monitorThread.setDaemon(true);
+        monitorThread.start();
+    }
+
+    /** 关闭监测线程与全部打开的文件句柄 (断开/切换连接时调用)。 */
+    public synchronized void close() {
+        closed = true;
+        Thread t = monitorThread;
+        monitorThread = null;
+        if (t != null) t.interrupt();
+        closeAllHandles();
+    }
+
+    private synchronized void checkDevices() {
+        for (Device d : devices) {
+            if (d.removed) continue;
+            if (!devicePresent(d)) removeDevice(d);
+        }
+    }
+
+    private void removeDevice(Device d) {
+        if (d.removed) return;
+        d.removed = true;
+        closeHandlesForDevice(d.id);
+        RdpClient.log("RDPDR 检测到 U 盘已拔出: " + d.name + " (" + d.rootPath + ")");
+        if (devicesAnnounced) {
+            Stream r = core(PAKID_DEVICELIST_REMOVE);
+            r.w32(1);
+            r.w32(d.id);
+            send(r);
+            RdpClient.log("RDPDR 已通知远程 Windows 移除磁盘图标: " + d.name + " deviceId=" + d.id);
+        }
+    }
+
+    private void closeHandlesForDevice(int deviceId) {
+        java.util.Iterator<Map.Entry<Integer, Handle>> it = handles.entrySet().iterator();
+        while (it.hasNext()) {
+            Handle h = it.next().getValue();
+            if (h != null && h.deviceId == deviceId) {
+                closeRaf(h);
+                it.remove();
+            }
+        }
+    }
+
+    private static boolean devicePresent(Device d) {
+        File r = d.root;
+        if (r == null || !r.exists() || !r.isDirectory()) return false;
+        if (d.checkMount && !isPathMounted(d.rootPath)) return false;
+        return true;
+    }
+
+    /** 读取 /proc/mounts 判断路径是否仍是有效挂载点 (Android 拔出 U 盘后挂载项会消失)。 */
+    private static boolean isPathMounted(String path) {
+        if (path == null || path.isEmpty()) return false;
+        java.io.BufferedReader br = null;
+        try {
+            br = new java.io.BufferedReader(new java.io.FileReader("/proc/mounts"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] p = line.split("\\s+");
+                if (p.length < 2) continue;
+                String mp = p[1];
+                if (mp.equals(path) || unescapeMount(mp).equals(path)) return true;
+            }
+        } catch (Throwable t) {
+            // 桌面 JVM 测试或无法读取 /proc/mounts 时, 退化为文件存在性判断
+            return true;
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static String unescapeMount(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 3 < s.length()) {
+                try {
+                    int v = Integer.parseInt(s.substring(i + 1, i + 4), 8);
+                    sb.append((char) v);
+                    i += 3;
+                    continue;
+                } catch (Throwable ignored) {
+                }
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
     // ================= packet entry =================
-    public void onPacket(byte[] data) {
+    public synchronized void onPacket(byte[] data) {
         if (data == null || data.length < 4) return;
         try {
             int component = Stream.u16(data, 0);
@@ -327,17 +447,25 @@ public final class RdpDr {
     }
 
     private void maybeAnnounceDevices() {
-        if (haveServerCaps && haveClientId && !devicesAnnounced && devices.length > 0) {
+        if (haveServerCaps && haveClientId && !devicesAnnounced && activeDeviceCount() > 0) {
             devicesAnnounced = true;
             sendDeviceAnnounce();
         }
     }
 
+    private int activeDeviceCount() {
+        int n = 0;
+        for (Device d : devices) if (!d.removed) n++;
+        return n;
+    }
+
     private void sendDeviceAnnounce() {
-        if (devices.length == 0) return;
+        int count = activeDeviceCount();
+        if (count == 0) return;
         Stream s = core(PAKID_DEVICELIST_ANNOUNCE);
-        s.w32(devices.length);
+        s.w32(count);
         for (Device d : devices) {
+            if (d.removed) continue;
             s.w32(DTYP_FILESYSTEM);
             s.w32(d.id);
             byte[] pref = new byte[8];
@@ -362,7 +490,15 @@ public final class RdpDr {
         int minor = s.u32();
 
         Device dev = deviceById(deviceId);
-        if (dev == null) {
+        if (dev != null && !dev.removed && !devicePresent(dev)) {
+            removeDevice(dev);
+        }
+        if (dev == null || dev.removed) {
+            if (dbgIrpErrors < 20) {
+                dbgIrpErrors++;
+                log("RDPDR 设备已移除或不存在, 拒绝 IRP: deviceId=" + deviceId
+                        + " major=0x" + Integer.toHexString(major) + " completionId=" + completionId);
+            }
             sendCompletion(deviceId, completionId, STATUS_NO_SUCH_DEVICE, new byte[0]);
             return;
         }
@@ -419,6 +555,12 @@ public final class RdpDr {
             out.reset();
             status = mapException(t);
         }
+        if (status != STATUS_SUCCESS && status != STATUS_NO_MORE_FILES && dbgIrpErrors < 30) {
+            dbgIrpErrors++;
+            log("RDPDR IRP 失败 major=0x" + Integer.toHexString(major) + " minor=0x"
+                    + Integer.toHexString(minor) + " fileId=" + fileId + " status=0x"
+                    + Integer.toHexString(status));
+        }
         sendCompletion(deviceId, completionId, status, out.toByteArray());
     }
 
@@ -436,8 +578,9 @@ public final class RdpDr {
     // ================= IRP: CREATE =================
     private int irpCreate(Device dev, Stream s, ByteArrayOutputStream out) throws IOException {
         if (s.remaining() < 32) return STATUS_INVALID_PARAMETER;
+        if (!devicePresent(dev)) return failCreate(out, STATUS_NO_SUCH_DEVICE);
         int desiredAccess = s.u32();
-        long allocationSize = u64(s);
+        u64(s); // AllocationSize (不预分配: 与 FreeRDP 一致, 由后续 WRITE / EndOfFile 决定)
         s.u32(); // FileAttributes
         s.u32(); // SharedAccess
         int disposition = s.u32();
@@ -460,6 +603,8 @@ public final class RdpDr {
         h.deviceId = dev.id;
         h.file = file;
         h.deleteOnClose = (options & FILE_DELETE_ON_CLOSE) != 0;
+        boolean createdNew = false;
+        boolean overwritten = false;
 
         if (exists && file.isDirectory()) {
             if (noDir) return failCreate(out, STATUS_FILE_IS_A_DIRECTORY);
@@ -474,6 +619,7 @@ public final class RdpDr {
             if (!file.mkdir() && !file.isDirectory())
                 return failCreate(out, STATUS_ACCESS_DENIED);
             h.isDir = true;
+            createdNew = true;
         } else if (exists) {
             // existing regular file
             if (wantDir) return failCreate(out, STATUS_NOT_A_DIRECTORY);
@@ -485,6 +631,7 @@ public final class RdpDr {
                 } else {
                     h.raf = new RandomAccessFile(file, "rw");
                     h.raf.setLength(0);
+                    overwritten = true;
                 }
             } catch (FileNotFoundException e) {
                 return failCreate(out, STATUS_ACCESS_DENIED);
@@ -500,16 +647,9 @@ public final class RdpDr {
             h.writable = true;
             try {
                 h.raf = new RandomAccessFile(file, "rw");
+                createdNew = true;
             } catch (FileNotFoundException e) {
                 return failCreate(out, STATUS_ACCESS_DENIED);
-            }
-        }
-
-        if (!h.isDir && allocationSize > 0 && allocationSize < (1L << 40)) {
-            try {
-                h.raf.seek(allocationSize - 1);
-                h.raf.write(0);
-            } catch (IOException ignored) {
             }
         }
 
@@ -518,16 +658,12 @@ public final class RdpDr {
         handles.put(h.id, h);
 
         int information;
-        switch (disposition) {
-            case FILE_OPEN_IF:
-                information = 1; // FILE_OPENED
-                break;
-            case FILE_OVERWRITE_IF:
-                information = 3; // FILE_OVERWRITTEN
-                break;
-            default:
-                information = 0; // FILE_SUPERSEDED
-                break;
+        if (createdNew) {
+            information = 2; // FILE_CREATED
+        } else if (overwritten) {
+            information = disposition == FILE_SUPERSEDE ? 0 : 3; // FILE_SUPERSEDED / FILE_OVERWRITTEN
+        } else {
+            information = 1; // FILE_OPENED
         }
         w32(out, h.id);
         w8(out, information);

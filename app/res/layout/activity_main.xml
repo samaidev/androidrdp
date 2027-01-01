@@ -22,6 +22,17 @@
             android:textColor="#FF2563AB" />
 
         <Button
+            android:id="@+id/btnSort"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginRight="8dp"
+            android:text="排序"
+            android:background="@drawable/btn_bg"
+            android:textColor="#FFFFFFFF"
+            android:paddingLeft="16dp"
+            android:paddingRight="16dp" />
+
+        <Button
             android:id="@+id/btnSettings"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

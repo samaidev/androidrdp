@@ -191,6 +191,12 @@ public class DesktopActivity extends Activity {
 
     private void initSession() {
         DebugLog.d("进入会话页 id=" + getIntent().getLongExtra("id", -1));
+        try {
+            // 软键盘弹出时覆盖/平移画面, 不压缩远程桌面布局; 默认收起, 由菜单"键盘"按钮主动唤起
+            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+                    | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        } catch (Throwable ignored) {
+        }
         setContentView(R.layout.activity_desktop);
         DebugLog.d("布局加载完成");
         store = new Store(this);
@@ -398,7 +404,7 @@ public class DesktopActivity extends Activity {
 
         addToolButton("键盘", new View.OnClickListener() {
             public void onClick(View v) {
-                desktopView.showKeyboard();
+                desktopView.toggleKeyboard();
             }
         });
         btnCtrl = addLatchButton("Ctrl", new View.OnClickListener() {
@@ -556,6 +562,23 @@ public class DesktopActivity extends Activity {
     private void refreshSessionSwitchButtons() {
         if (toolbar == null) return;
         java.util.List<SessionHolder.Session> others = SessionHolder.listOtherActiveSessions(connId);
+        // 菜单里的其它已登录电脑按钮也按电脑列表的排序方式排列
+        final java.util.Map<Long, Integer> sortIndex = new java.util.HashMap<Long, Integer>();
+        try {
+            java.util.List<Store.Connection> ordered = store.list();
+            Store.sort(ordered, Prefs.getConnectionSortMode(this));
+            for (int i = 0; i < ordered.size(); i++) sortIndex.put(ordered.get(i).id, i);
+        } catch (Throwable ignored) {
+        }
+        java.util.Collections.sort(others, new java.util.Comparator<SessionHolder.Session>() {
+            public int compare(SessionHolder.Session a, SessionHolder.Session b) {
+                Integer ia = sortIndex.get(a.connId);
+                Integer ib = sortIndex.get(b.connId);
+                int va = ia == null ? Integer.MAX_VALUE : ia;
+                int vb = ib == null ? Integer.MAX_VALUE : ib;
+                return va < vb ? -1 : (va > vb ? 1 : 0);
+            }
+        });
         StringBuilder sig = new StringBuilder();
         for (SessionHolder.Session s : others) {
             String name = (s.con != null && s.con.name != null) ? s.con.name : "";
@@ -986,6 +1009,10 @@ public class DesktopActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (desktopView != null && desktopView.isKeyboardVisible()) {
+                desktopView.hideKeyboard();
+                return true;
+            }
             if (event != null && (event.getSource() & android.view.InputDevice.SOURCE_MOUSE) != 0) {
                 // 鼠标右键被系统映射成了返回键
                 if (desktopView != null && event.getRepeatCount() == 0) {

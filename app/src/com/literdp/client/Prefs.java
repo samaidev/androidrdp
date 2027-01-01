@@ -97,6 +97,13 @@ public final class Prefs {
     public static boolean getAutoUpdate(Context c) { return sp(c).getBoolean("autoUpdate", true); }
     public static void setAutoUpdate(Context c, boolean v) { sp(c).edit().putBoolean("autoUpdate", v).apply(); }
 
+    /** 电脑列表排序方式: 0 最近使用, 1 按名称, 2 按地址, 3 手动排序。 */
+    public static int getConnectionSortMode(Context c) {
+        int m = sp(c).getInt("connectionSortMode", Store.SORT_RECENT);
+        return (m >= 0 && m <= Store.SORT_MANUAL) ? m : Store.SORT_RECENT;
+    }
+    public static void setConnectionSortMode(Context c, int v) { sp(c).edit().putInt("connectionSortMode", v).apply(); }
+
     /** 已自动弹窗提示过的版本号, 同一版本只提示一次。 */
     public static int getLastUpdatePrompt(Context c) { return sp(c).getInt("lastUpdatePrompt", 0); }
     public static void setLastUpdatePrompt(Context c, int v) { sp(c).edit().putInt("lastUpdatePrompt", v).apply(); }

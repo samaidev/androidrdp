@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
+import android.widget.Button;
 import android.widget.ListView;
 import android.widget.TextView;
 
@@ -68,11 +69,36 @@ public class MainActivity extends Activity {
                 startActivityForResult(it, 100);
             }
         });
+        findViewById(R.id.btnSort).setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                showSortDialog();
+            }
+        });
         findViewById(R.id.btnSettings).setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 startActivity(new Intent(MainActivity.this, SettingsActivity.class));
             }
         });
+    }
+
+    /** 选择电脑列表排序方式: 最近使用 / 名称 / 地址 / 手动排序。 */
+    private void showSortDialog() {
+        final int current = Prefs.getConnectionSortMode(this);
+        new AlertDialog.Builder(this)
+                .setTitle("电脑列表排序")
+                .setSingleChoiceItems(Store.SORT_NAMES, current, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        if (which == Store.SORT_MANUAL && current != Store.SORT_MANUAL) {
+                            // 切到手动排序时, 保留当前看到的顺序作为手动顺序
+                            store.saveManualOrder(connections);
+                        }
+                        Prefs.setConnectionSortMode(MainActivity.this, which);
+                        d.dismiss();
+                        reload();
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     @Override
@@ -108,7 +134,11 @@ public class MainActivity extends Activity {
     }
 
     private void reload() {
+        int mode = Prefs.getConnectionSortMode(this);
         connections = store.list();
+        Store.sort(connections, mode);
+        Button sortBtn = (Button) findViewById(R.id.btnSort);
+        if (sortBtn != null) sortBtn.setText("排序: " + Store.sortName(mode));
         adapter.notifyDataSetChanged();
     }
 
@@ -133,34 +163,52 @@ public class MainActivity extends Activity {
     private void showActions(final int position) {
         final Store.Connection con = connections.get(position);
         final boolean isActive = SessionHolder.isActive(con.id);
-        final CharSequence[] items = isActive
-                ? new CharSequence[]{
-                        getString(R.string.action_edit),
-                        getString(R.string.action_duplicate),
-                        "断开连接",
-                        getString(R.string.action_delete)
-                }
-                : new CharSequence[]{
-                        getString(R.string.action_edit),
-                        getString(R.string.action_duplicate),
-                        getString(R.string.action_delete)
-                };
+        final boolean manual = Prefs.getConnectionSortMode(this) == Store.SORT_MANUAL;
+        final java.util.List<CharSequence> labels = new java.util.ArrayList<CharSequence>();
+        final java.util.List<Integer> actions = new java.util.ArrayList<Integer>();
+        // action: 0 上移, 1 下移, 2 编辑, 3 复制, 4 断开, 5 删除
+        if (manual) {
+            labels.add("上移");
+            actions.add(0);
+            labels.add("下移");
+            actions.add(1);
+        }
+        labels.add(getString(R.string.action_edit));
+        actions.add(2);
+        labels.add(getString(R.string.action_duplicate));
+        actions.add(3);
+        if (isActive) {
+            labels.add("断开连接");
+            actions.add(4);
+        }
+        labels.add(getString(R.string.action_delete));
+        actions.add(5);
         new AlertDialog.Builder(this)
                 .setTitle(con.name)
-                .setItems(items, new DialogInterface.OnClickListener() {
+                .setItems(labels.toArray(new CharSequence[0]), new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int which) {
-                        if (which == 0) {
+                        int action = actions.get(which);
+                        if (action == 0 || action == 1) {
+                            int target = position + (action == 0 ? -1 : 1);
+                            if (target < 0 || target >= connections.size()) {
+                                ToastHelper.show(MainActivity.this, action == 0 ? "已经在最上面了" : "已经在最下面了");
+                                return;
+                            }
+                            java.util.Collections.swap(connections, position, target);
+                            store.saveManualOrder(connections);
+                            reload();
+                        } else if (action == 2) {
                             Intent it = new Intent(MainActivity.this, ConnectionEditor.class);
                             it.putExtra("id", con.id);
                             startActivityForResult(it, 100);
-                        } else if (which == 1) {
+                        } else if (action == 3) {
                             Store.Connection copy = new Store.Connection();
                             copyFrom(con, copy);
                             copy.name = con.name + " - 副本";
                             copy.id = -1;
                             store.save(copy);
                             reload();
-                        } else if (isActive && which == 2) {
+                        } else if (action == 4) {
                             SessionHolder.close(con.id, "已断开");
                             reload();
                         } else {

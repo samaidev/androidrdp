@@ -1,6 +1,7 @@
 package com.literdp.client;
 
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
@@ -29,6 +30,7 @@ public final class DesktopView extends View {
     public static final int TOUCH_POINTER = 1;
 
     private RdpClient client;
+    private boolean keyboardRequested;
     /** 画面按 256x256 分块缓存: 只有脏块才重新 setPixels, HW 纹理也只重传被改动的块。 */
     private static final int TILE = 256;
     private Bitmap[] tiles;
@@ -980,9 +982,16 @@ public final class DesktopView extends View {
 
     /** IME 文本输入 (onCreateInputConnection 委托)。 */
     public InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
-        outAttrs.inputType = android.text.InputType.TYPE_NULL;
+        // 不能用 TYPE_NULL: 很多 Android TV 输入法看到 inputType=TYPE_NULL 会直接拒绝弹出。
+        outAttrs.inputType = android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE;
         outAttrs.imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN
                 | android.view.inputmethod.EditorInfo.IME_ACTION_NONE;
+        outAttrs.initialSelStart = 0;
+        outAttrs.initialSelEnd = 0;
+        outAttrs.packageName = getContext().getPackageName();
+        keyboardRequested = true;
         return new BaseInputConnectionShim(this);
     }
 
@@ -1042,20 +1051,109 @@ public final class DesktopView extends View {
 
     /** Show the soft keyboard. */
     public void showKeyboard() {
+        final android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager) getContext()
+                        .getSystemService(Context.INPUT_METHOD_SERVICE);
+        int imeCount = -1;
+        if (imm != null) {
+            try {
+                java.util.List<android.view.inputmethod.InputMethodInfo> list = imm.getEnabledInputMethodList();
+                imeCount = list == null ? 0 : list.size();
+            } catch (Throwable ignored) {
+            }
+        }
+        DebugLog.d("软键盘: 请求弹出 imeCount=" + imeCount + " windowToken=" + (getWindowToken() != null)
+                + " focus=" + isFocused());
+        // 先让桌面画布重新拿到焦点, 否则焦点还在工具条按钮上, IME 不会附着到画布
+        requestFocus();
+        if (imm == null) return;
+        if (imeCount == 0) {
+            // 系统没有启用任何输入法: 打开安卓输入法设置页, 方便开启虚拟键盘
+            keyboardRequested = false;
+            try {
+                Intent it = new Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS);
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(it);
+                DebugLog.w("软键盘: 系统没有启用的输入法, 已打开输入法设置", null);
+            } catch (Throwable t) {
+                DebugLog.w("软键盘: 打开输入法设置失败 " + t, null);
+            }
+            return;
+        }
+        keyboardRequested = true;
+        // 重新绑定输入连接, 并在焦点切换完成后再 show, 兼容 Android 4.4 老盒子的 InputMethodManager
+        try { imm.restartInput(this); } catch (Throwable ignored) {
+        }
+        post(new Runnable() {
+            public void run() {
+                requestFocus();
+                boolean ok = false;
+                try {
+                    ok = imm.showSoftInput(DesktopView.this,
+                            android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+                } catch (Throwable t) {
+                    DebugLog.w("软键盘: showSoftInput 异常 " + t, null);
+                }
+                DebugLog.d("软键盘: showSoftInput(SHOW_FORCED)=" + ok + " focus=" + isFocused());
+                if (!ok) {
+                    // 部分盒子第一次会返回 false, 稍后再试一次隐式弹出
+                    postDelayed(new Runnable() {
+                        public void run() {
+                            try {
+                                boolean ok2 = imm.showSoftInput(DesktopView.this,
+                                        android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                                DebugLog.d("软键盘: 重试 showSoftInput(SHOW_IMPLICIT)=" + ok2);
+                                if (!ok2) keyboardRequested = false;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }, 150);
+                }
+            }
+        });
+    }
+
+    /** 菜单“键盘”按钮: 键盘没弹出就弹出, 已弹出则收起。 */
+    public void toggleKeyboard() {
         android.view.inputmethod.InputMethodManager imm =
                 (android.view.inputmethod.InputMethodManager) getContext()
                         .getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm != null) {
-            imm.showSoftInput(this, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+        Boolean actual = readImeShown(imm);
+        boolean shown = actual != null ? actual : keyboardRequested;
+        DebugLog.d("软键盘: 点击切换 shown=" + shown + (actual != null ? " (系统状态)" : " (本地状态)"));
+        if (shown) hideKeyboard();
+        else showKeyboard();
+    }
+
+    public boolean isKeyboardVisible() {
+        android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager) getContext()
+                        .getSystemService(Context.INPUT_METHOD_SERVICE);
+        Boolean actual = readImeShown(imm);
+        return actual != null ? actual : keyboardRequested;
+    }
+
+    /** 反射读取 InputMethodManager.mIsInputViewShown (Android 4.4 可用), 失败返回 null。 */
+    private static Boolean readImeShown(android.view.inputmethod.InputMethodManager imm) {
+        if (imm == null) return Boolean.FALSE;
+        try {
+            java.lang.reflect.Field f = android.view.inputmethod.InputMethodManager.class
+                    .getDeclaredField("mIsInputViewShown");
+            f.setAccessible(true);
+            return f.getBoolean(imm);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
     public void hideKeyboard() {
+        keyboardRequested = false;
         android.view.inputmethod.InputMethodManager imm =
                 (android.view.inputmethod.InputMethodManager) getContext()
                         .getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm != null) {
             imm.hideSoftInputFromWindow(getWindowToken(), 0);
+            DebugLog.d("软键盘: 已收起");
         }
     }
 }
